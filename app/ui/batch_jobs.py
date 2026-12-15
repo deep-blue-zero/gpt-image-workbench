@@ -4,6 +4,7 @@ import gradio as gr
 
 from app.api.errors import WorkbenchError, classify_error
 from app.storage.security import sanitize
+from app.ui.google_controls import PROVIDERS
 from app.ui.views import money
 
 
@@ -13,14 +14,18 @@ def build_batch_jobs(workbench):
     def choices():
         names = {e["id"]: e["name"] for e in workbench.repo.experiments()}
         return [
-            (f"{names[j['experiment_id']]} · {j['model']} · {j['status']} · {j['id'][:8]}", j["id"])
+            (
+                f"{PROVIDERS[j['provider_id']]} · {names[j['experiment_id']]} · {j['model']} · {j['status']} · {j['id'][:8]}",
+                j["id"],
+            )
             for j in workbench.repo.batch_jobs()
         ]
 
     gr.Markdown(
-        "Official Batch jobs run on OpenAI's servers within a **24-hour completion window**, including while this app is closed. "
+        "Official Batch jobs run at OpenAI or Google while this app is closed. Allow a **24-hour processing window**. "
         "Check status, then import results into Gallery, Experiments, and Usage & Costs. "
-        "Each model and endpoint has its own job. A refusal does not stop other requests in a submitted Batch."
+        "Each model and endpoint has its own job. A refusal does not stop other requests in a submitted Batch. "
+        "Google Batch has offline coverage only. Live acceptance and billing remain unverified."
     )
     selected = gr.Dropdown(choices(), label="Saved Batch job", value=None)
     with gr.Row():
@@ -28,7 +33,7 @@ def build_batch_jobs(workbench):
         check = gr.Button("Check remote status")
         collect = gr.Button("Import available results", variant="primary")
         cancel = gr.Button("Cancel selected Batch", variant="stop")
-    summary = gr.Markdown("Select a saved Batch job. Refreshing this list does not contact OpenAI.")
+    summary = gr.Markdown("Select a saved Batch job. Refreshing this list reads only the local library.")
     rows = gr.Dataframe(
         headers=[
             "Request",
@@ -44,10 +49,12 @@ def build_batch_jobs(workbench):
     )
     with gr.Accordion("Batch details and submission recovery", open=False):
         details = gr.JSON(label="Saved provider status, file IDs and diagnostics")
-        remote_id = gr.Textbox(label="Remote Batch ID (optional recovery)", placeholder="batch_…")
+        remote_id = gr.Textbox(
+            label="Remote Batch ID (optional recovery)", placeholder="batch_… or batches/…"
+        )
         gr.Markdown(
             "If submission was interrupted, Check remote status searches recent jobs using the saved identity. "
-            "You can also paste the Batch ID from your OpenAI dashboard. Unknown submissions are never resubmitted automatically. "
+            "You can also paste a verified remote ID for this provider. Unknown submissions are never resubmitted automatically. "
             "Resume is available only for jobs known not to have been created."
         )
         confirm = gr.Checkbox(
@@ -56,9 +63,9 @@ def build_batch_jobs(workbench):
         )
         resume = gr.Button("Resume submission of unsubmitted job")
     gr.Markdown(
-        "Remote cancellation may take up to 10 minutes. Completed requests can still be billed and imported. "
-        "The top cancellation button only stops local work. Uploaded inputs and references expire after 30 days; "
-        "download remote result files before their 30-day expiry. Importing again reuses saved results."
+        "Remote cancellation can take time. Completed requests can still be billed and imported. "
+        "The top cancellation button only stops local work. Import results promptly, before provider files expire. "
+        "Importing again reuses saved results."
     )
     notice = gr.Markdown()
 
@@ -68,14 +75,25 @@ def build_batch_jobs(workbench):
         job = service.store.job(identity)
         records = service.store.requests(identity)
         provider = job.get("provider") or {}
-        total = sum(r["estimated_cost"] or 0 for r in records)
+        total = (
+            None
+            if any(r["estimated_cost"] is None for r in records)
+            else sum(r["estimated_cost"] for r in records)
+        )
         calculated = sum(r["calculated_cost"] or 0 for r in records)
         missing = sum(r["calculated_cost"] is None for r in records)
+        counts = provider.get("request_counts")
+        counts = counts if isinstance(counts, dict) else {}
+        summary = " · ".join(
+            f"{field} {counts[field]}"
+            for field in ("total", "completed", "failed", "cancelled")
+            if type(counts.get(field)) is int
+        )
         text = (
-            f"**{job['status']}** · import: **{job['import_state']}** · {len(records)} requests\n\n"
-            f"Saved Batch estimate: **{money(total)}** · known usage-derived cost: **{money(calculated)}** · "
-            f"requests without calculated cost: {missing}.\n\n"
-            f"Remote counts: {provider.get('request_counts', 'not yet available')}."
+            f"**{PROVIDERS[job['provider_id']]}** · **{job['status']}** · import **{job['import_state']}** · {len(records)} requests\n\n"
+            f"Saved Batch estimate **{money(total)}** · known usage-derived cost **{money(calculated)}** · "
+            f"{missing} requests without calculated cost.\n\n"
+            f"Remote counts · {summary or 'not yet available'}"
         )
         values = [
             [
@@ -89,7 +107,7 @@ def build_batch_jobs(workbench):
             ]
             for r in records
         ]
-        return text, values, job, False
+        return text, values, sanitize(job, for_export=True), False
 
     def refresh_batches():
         return gr.update(choices=choices(), value=None), *inspect_batch(None)

@@ -4,8 +4,12 @@ from pathlib import Path
 
 import gradio as gr
 
-from app.models.spec import PRESETS
+from app.models.spec import PRESETS, GoogleOptions
 from app.processing.metadata import recover_image_metadata
+from app.storage.security import sanitize
+from app.ui.google_controls import PROVIDERS, restore_google
+
+PROVIDER_INDEX = 14
 
 FORM_FIELDS = {
     "model": 0,
@@ -23,7 +27,7 @@ FORM_FIELDS = {
 }
 
 
-def image_metadata_controls(workbench, prefix):
+def image_metadata_controls(workbench, prefix, processing_mode):
     """Create beside the prompt, then bind after the remaining form controls exist."""
     recovered = gr.State(None)
     with gr.Accordion(
@@ -60,7 +64,16 @@ def image_metadata_controls(workbench, prefix):
                     raise ValueError("Drop one PNG, JPEG, or WebP image to inspect it locally.")
                 report = recover_image_metadata(Path(file), workbench.repo, workbench.registry)
                 fields = report["fields"]
-                visible = {key: value for key, value in report.items() if key != "path"}
+                visible = sanitize(
+                    {key: value for key, value in report.items() if key != "path"}, for_export=True
+                )
+                display = {}
+                if report.get("provider") in PROVIDERS:
+                    display["provider"] = PROVIDERS[report["provider"]]
+                display.update(
+                    {key: value for key, value in fields.items() if key not in {"google", "prompt"}}
+                )
+                display.update(fields.get("google", {}))
                 description = (
                     f"Recovered **{len(fields)} field(s)**. Source: **{report['source']}**."
                     if fields
@@ -76,11 +89,7 @@ def image_metadata_controls(workbench, prefix):
                     gr.update(interactive=bool(fields) and not report["invalid_fields"]),
                     gr.update(interactive=bool(fields.get("prompt"))),
                     gr.update(open=True),
-                    "\n".join(
-                        f"{name.replace('_', ' ')}: {value}"
-                        for name, value in fields.items()
-                        if name != "prompt"
-                    ),
+                    "\n".join(f"{name.replace('_', ' ')}: {value}" for name, value in display.items()),
                 )
             except (ValueError, OSError) as exc:
                 return (
@@ -144,6 +153,45 @@ def image_metadata_controls(workbench, prefix):
             if not fields:
                 raise gr.Error("No settings were recovered.", print_exception=False)
             updates, merged = [gr.skip() for _ in form.inputs], list(current)
+            if report.get("provider") == "google":
+                if "model" not in fields or "google" not in fields:
+                    raise gr.Error(
+                        "Google settings are incomplete. Use the recovered prompt only.",
+                        print_exception=False,
+                    )
+                options = GoogleOptions(**{**fields["google"], "grounding": False, "conversation": "off"})
+                if not form.editing and options.task != "image":
+                    raise gr.Error(
+                        "Recover this task in Edit and select a source image.", print_exception=False
+                    )
+                if "prompt" in fields:
+                    updates[1] = fields["prompt"]
+                updates[PROVIDER_INDEX] = "google"
+                mode = current[-1] if len(current) > len(form.inputs) else "standard"
+                updates[PROVIDER_INDEX + 1 : -2] = restore_google(
+                    workbench.registry,
+                    fields["model"],
+                    options,
+                    editing=form.editing,
+                    mode=mode,
+                )
+                return [
+                    *updates,
+                    gr.skip(),
+                    "Google settings applied. Search and stored conversation history stay off. Review the preview before submitting.",
+                ]
+            if (
+                not report.get("provider")
+                and set(fields) - {"prompt"}
+                and current[PROVIDER_INDEX] == "google"
+            ):
+                raise gr.Error(
+                    "The file contains OpenAI-style controls without a verified provider. "
+                    "Select OpenAI first, or use only the recovered prompt.",
+                    print_exception=False,
+                )
+            if report.get("provider") == "openai" or set(fields) - {"prompt"}:
+                updates[PROVIDER_INDEX] = "openai"
             for field, index in FORM_FIELDS.items():
                 if field in fields:
                     value = fields[field]
@@ -178,7 +226,7 @@ def image_metadata_controls(workbench, prefix):
 
         apply_all.click(
             apply_metadata,
-            [recovered, upload, *form.inputs],
+            [recovered, upload, *form.inputs, processing_mode],
             [*form.inputs, form.preset, status],
             api_visibility="private",
         )
