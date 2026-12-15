@@ -1,4 +1,4 @@
-"""Install, run, upgrade, and uninstall isolated release copies. Never call OpenAI."""
+"""Install, run, upgrade, and uninstall isolated release copies. Never call a provider."""
 
 from __future__ import annotations
 
@@ -6,7 +6,9 @@ import argparse
 import hashlib
 import json
 import os
+import re
 import socket
+import sqlite3
 import subprocess
 import tempfile
 import time
@@ -99,6 +101,59 @@ def check_restart(command, library, env=None):
         assert not marker.exists(), "The test worker must release its library."
 
 
+def prepare_v2_library(folder):
+    """Exercise the frozen app's migration path without copying an actual user library."""
+    from app.storage.schema import _add_batches, _create_library
+
+    folder.mkdir(parents=True, exist_ok=True)
+    db = sqlite3.connect(folder / "workbench.sqlite3")
+    try:
+        with db:
+            _create_library(db)
+            _add_batches(db)
+            db.execute("PRAGMA user_version = 2")
+            db.execute(
+                """INSERT INTO requests(id,created_at,local_day,local_month,status,spec_json,estimate_json,
+                   pricing_json,estimated_cost,calculated_cost) VALUES
+                   ('legacy','2026-01-01','2026-01-01','2026-01','succeeded',?,'{}','{}',0.01,0.02)""",
+                (json.dumps({"model": "gpt-image-2.5-flare", "prompt": "Offline legacy sample"}),),
+            )
+    finally:
+        db.close()
+
+
+def check_package(report, folder):
+    assert report["frozen"] and report["api_access"] is False
+    assert all(
+        report[key] == "passed"
+        for key in ("google_sdk", "provider_vault_isolation", "multi_provider_preview")
+    )
+    db = sqlite3.connect(folder / "workbench.sqlite3")
+    try:
+        assert db.execute("PRAGMA user_version").fetchone()[0] == 3
+        assert db.execute("SELECT provider,calculated_cost FROM requests WHERE id='legacy'").fetchone() == (
+            "openai",
+            0.02,
+        )
+        assert db.execute("SELECT COUNT(*) FROM requests").fetchone()[0] == 1
+    finally:
+        db.close()
+
+
+def verify_assets(installer: Path, archive: Path) -> dict[str, str]:
+    """Bind the validation report to the actual packages before either can run."""
+    checksums = {}
+    for path in (installer, archive):
+        with path.open("rb") as stream:
+            checksums[path.name] = hashlib.file_digest(stream, "sha256").hexdigest()
+    manifest = (installer.parent / "SHA256SUMS.txt").read_text("utf-8").splitlines()
+    if sorted(manifest) != sorted(f"{digest}  {name}" for name, digest in checksums.items()):
+        raise ValueError(
+            "SHA256SUMS.txt does not match the installer and portable ZIP. Rebuild both packages."
+        )
+    return checksums
+
+
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--assets", type=Path, default=Path("dist/releases"))
@@ -106,11 +161,28 @@ def main():
     args = parser.parse_args()
     (installer,) = args.assets.resolve().glob("*-setup.exe")
     (archive,) = args.assets.resolve().glob("*-portable.zip")
+    checksums = verify_assets(installer, archive)
+    revision = os.environ.get("GITHUB_SHA", "") if os.environ.get("GITHUB_ACTIONS") == "true" else ""
+    if revision and not re.fullmatch("[0-9a-f]{40}", revision):
+        raise ValueError("Expected a GitHub commit SHA for the Windows smoke report.")
     # TemporaryDirectory owns only this new isolated tree; it cannot delete user libraries.
     with tempfile.TemporaryDirectory(prefix="workbench-release-") as directory:
         scratch = Path(directory)
         env = os.environ.copy()
-        for key in ("OPENAI_API_KEY", "PYTHONHOME", "PYTHONPATH", "WORKBENCH_DATA_DIR", "WORKBENCH_RUN_LIVE"):
+        for key in (
+            "OPENAI_API_KEY",
+            "GEMINI_API_KEY",
+            "GOOGLE_API_KEY",
+            "GOOGLE_GENAI_USE_VERTEXAI",
+            "GOOGLE_GENAI_USE_ENTERPRISE",
+            "GOOGLE_GENAI_CLIENT_MODE",
+            "GOOGLE_GENAI_DEBUG",
+            "PYTHONHOME",
+            "PYTHONPATH",
+            "WORKBENCH_DATA_DIR",
+            "WORKBENCH_RUN_LIVE",
+            "WORKBENCH_RUN_GOOGLE_LIVE",
+        ):
             env.pop(key, None)
         env["LOCALAPPDATA"] = str(scratch / "profile")
         # The executable must operate without any Python or development tools on PATH.
@@ -120,6 +192,7 @@ def main():
         with zipfile.ZipFile(archive) as zipped:
             zipped.extractall(portable)
         portable_root = portable / "GPT Image Workbench"
+        prepare_v2_library(portable_root / "data")
         portable_report = scratch / "portable.json"
         run(
             portable_root / "GPTImageWorkbench.exe",
@@ -133,7 +206,7 @@ def main():
         assert Path(portable_result["data_dir"]).samefile(portable_root / "data"), (
             f"Portable library {portable_result['data_dir']} is not {portable_root / 'data'}"
         )
-        assert portable_result["frozen"] and portable_result["api_access"] is False
+        check_package(portable_result, portable_root / "data")
         check_restart([portable_root / "GPTImageWorkbench.exe"], portable_root / "data", env)
 
         install_root = scratch / "Installed app"
@@ -148,7 +221,9 @@ def main():
         ]
         run(installer, switches, env)
         installed_report = scratch / "installed.json"
+        library = scratch / "profile/GPT Image Workbench/data"
         try:
+            prepare_v2_library(library)
             run(
                 install_root / "GPTImageWorkbench.exe",
                 ["--self-test", str(installed_report)],
@@ -156,7 +231,7 @@ def main():
                 installed_report,
             )
             result = json.loads(installed_report.read_text())
-            library = scratch / "profile/GPT Image Workbench/data"
+            check_package(result, library)
             assert Path(result["data_dir"]).samefile(library), (
                 f"Installed library {result['data_dir']} is not {library}"
             )
@@ -176,6 +251,7 @@ def main():
                 env,
                 installed_report,
             )
+            check_package(json.loads(installed_report.read_text()), library)
             assert marker.read_text() == "keep my library"
             assert json.loads(settings.read_text())["default_moderation"] == "low"
             assert hashlib.sha256(original.read_bytes()).hexdigest() == digest
@@ -190,6 +266,8 @@ def main():
             json.dumps(
                 {
                     "status": "passed",
+                    "workflow_commit": revision or None,
+                    "package_sha256": checksums,
                     "portable": portable_result["status"],
                     "installed": result["status"],
                     "portable_webp_reference": portable_result["webp_reference"],
@@ -199,6 +277,10 @@ def main():
                     "upgrade_preserved_library": True,
                     "uninstall_preserved_library": True,
                     "python_on_child_path": False,
+                    "google_sdk_both_packages": "passed",
+                    "provider_vault_isolation": "passed",
+                    "standard_and_batch_previews": "passed",
+                    "legacy_library_migration": "passed",
                     "paid_api_requests": 0,
                 },
                 indent=2,

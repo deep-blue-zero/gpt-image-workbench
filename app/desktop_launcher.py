@@ -200,7 +200,7 @@ class Launcher:
                 and not messagebox.askokcancel(
                     "Finish request and quit?",
                     "The current request will finish and its result will be saved. Remaining queued requests will be "
-                    "cancelled. Submitted remote Batch jobs continue at OpenAI. Quit when saving finishes?",
+                    "cancelled. Submitted remote Batch jobs continue at their providers. Quit when saving finishes?",
                 )
             ):
                 return
@@ -222,16 +222,35 @@ def self_test(args):
 
         from PIL import Image
 
+        from app.api.google import developer_client
+        from app.api.google_batch import build_batch_line
         from app.api.payload import reference_file_part
         from app.credentials import WindowsCredentialStore
+        from app.experiments import Run
+        from app.models.spec import DEFAULT_GOOGLE_MODEL, GenerationSpec
 
-        vault = WindowsCredentialStore(config.data_dir)
-        vault.service = "GPT Image Workbench package test " + uuid4().hex
+        # Never read or change a user's real vault entries, including the active library.
+        suffix = uuid4().hex
+        vaults = [WindowsCredentialStore(config.data_dir, name) for name in ("openai", "google")]
+        assert vaults[0].service != vaults[1].service
+        for vault in vaults:
+            vault.service += " package test " + suffix
+        samples = [uuid4().hex for _ in vaults]
         try:
-            vault.set("offline-packaged-credential-fixture")
-            assert vault.get() == "offline-packaged-credential-fixture"
+            for vault, sample in zip(vaults, samples, strict=True):
+                vault.set(sample)
+            assert [v.get() for v in vaults] == samples
         finally:
-            vault.delete()
+            for vault in vaults:
+                vault.delete()
+        # Force lazy SDK imports in both frozen packages without sending a request.
+        client = developer_client(uuid4().hex, config.settings)
+        try:
+            assert callable(client.models.generate_content)
+            assert callable(client.interactions.create)
+            assert callable(client.batches.create) and callable(client.files.upload)
+        finally:
+            client.close()
         url = server.start()
         with urllib.request.urlopen(url, timeout=30) as response:
             page = response.read().decode("utf-8")
@@ -253,8 +272,24 @@ def self_test(args):
             with server.workbench.repo.image_path(reference).open("rb") as source:
                 _, content, media_type = reference_file_part(source)
                 assert media_type == "image/webp" and content.read() == webp.read_bytes()
-        assert config.api_key is None
-        assert any(c.get("props", {}).get("label") == "OpenAI API key" for c in ui["components"])
+        wb = server.workbench
+        assert config.api_key is None and config.key_for("google") is None
+        labels = {
+            c.get("props", {}).get("label")
+            for c in ui["components"]
+            if isinstance(c.get("props", {}).get("label"), str)
+        }
+        assert {"OpenAI API key", "Google API key", "Google model"} <= labels
+        assert DEFAULT_GOOGLE_MODEL in wb.registry.models_for("google")
+        google = GenerationSpec.for_google("Recolor this reference.", reference_ids=(reference,))
+        openai = GenerationSpec(prompt=google.prompt, operation="edit", reference_ids=(reference,))
+        runs = [Run(openai, 1, 1), Run(google, 2, 1)]
+        assert wb.prepare("Offline comparison", runs).total > 0
+        assert wb.prepare("Offline Batch preview", runs, "batch").total > 0
+        line = build_batch_line(google, [wb.repo.image_path(reference)], "test")
+        assert line["request"]["contents"][0]["parts"][0]["inlineData"]["mimeType"] == "image/webp"
+        assert not wb.config.key_for("google")
+
         result = {
             "status": "passed",
             "frozen": bool(getattr(sys, "frozen", False)),
@@ -264,6 +299,9 @@ def self_test(args):
             "components": len(ui["components"]),
             "tk": tk.TkVersion,
             "credential_manager": "passed",
+            "provider_vault_isolation": "passed",
+            "google_sdk": "passed",
+            "multi_provider_preview": "passed",
             "webp_reference": "passed",
             "frontend_assets": len(assets),
         }

@@ -1,3 +1,4 @@
+import hashlib
 import json
 import multiprocessing
 import socket
@@ -16,7 +17,21 @@ from app.desktop_server import AlreadyRunning, DesktopServer, available_port, ex
 from app.lifecycle import _run
 from app.paths import application_root, default_data_dir
 from app.service import Job, Workbench
-from scripts.smoke_windows import check_restart
+from scripts.smoke_windows import check_restart, verify_assets
+
+
+def test_smoke_report_verifies_exact_windows_assets_before_launch(tmp_path):
+    installer = tmp_path / "workbench-setup.exe"
+    portable = tmp_path / "workbench-portable.zip"
+    installer.write_bytes(b"installer fixture")
+    portable.write_bytes(b"portable fixture")
+    expected = {p.name: hashlib.sha256(p.read_bytes()).hexdigest() for p in (installer, portable)}
+    manifest = tmp_path / "SHA256SUMS.txt"
+    manifest.write_text("".join(f"{digest}  {name}\n" for name, digest in expected.items()), encoding="utf-8")
+    assert verify_assets(installer, portable) == expected
+    portable.write_bytes(b"changed after build")
+    with pytest.raises(ValueError, match="SHA256SUMS"):
+        verify_assets(installer, portable)
 
 
 def test_installed_and_portable_defaults_ignore_working_directory(tmp_path, monkeypatch):
