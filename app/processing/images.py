@@ -10,8 +10,10 @@ from pathlib import Path
 
 from PIL import Image, ImageOps, UnidentifiedImageError
 
-MAX_IMAGE_BYTES = 100_000_000
-MAX_INPUT_PIXELS = 50_000_000
+# Allow an 8192² RGBA original with PNG overhead. Individual providers impose
+# much smaller reference-upload limits, checked separately before submission.
+MAX_IMAGE_BYTES = 300_000_000
+MAX_INPUT_PIXELS = 72_000_000
 FORMATS = {"PNG": "png", "JPEG": "jpeg", "WEBP": "webp"}
 
 
@@ -37,7 +39,7 @@ def inspect_bytes(raw: bytes, *, byte_limit: int = MAX_IMAGE_BYTES) -> ImageInfo
             with Image.open(io.BytesIO(raw)) as image:
                 fmt = FORMATS.get(image.format or "")
                 if not fmt or image.width * image.height > MAX_INPUT_PIXELS:
-                    raise ImageDataError("Use a PNG, JPEG or WebP image with at most 50 million pixels.")
+                    raise ImageDataError("Use a PNG, JPEG or WebP image with at most 72 million pixels.")
                 if getattr(image, "n_frames", 1) != 1:
                     raise ImageDataError("Animated images are not supported. Export one still frame first.")
                 width, height = image.size
@@ -67,8 +69,8 @@ def decode_image(encoded: str) -> tuple[bytes, ImageInfo]:
 
 def thumbnail(raw: bytes) -> bytes:
     with Image.open(io.BytesIO(raw)) as original:
+        original.thumbnail((384, 384), Image.Resampling.LANCZOS)
         image = ImageOps.exif_transpose(original).convert("RGBA")
-        image.thumbnail((384, 384), Image.Resampling.LANCZOS)
         target = io.BytesIO()
         image.save(target, format="PNG")
         return target.getvalue()

@@ -22,6 +22,8 @@ dist/
 # Local registry overrides and artifacts from other data-directory choices.
 /config/capabilities.json
 /config/pricing.json
+/config/google_capabilities.json
+/config/google_pricing.json
 *.sqlite
 *.sqlite3
 *.sqlite3-*

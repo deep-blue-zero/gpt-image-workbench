@@ -3,6 +3,7 @@ from __future__ import annotations
 import json
 import logging
 import os
+import threading
 from dataclasses import asdict, dataclass
 from pathlib import Path
 from zoneinfo import ZoneInfo
@@ -24,6 +25,9 @@ class Settings:
     reference_token_allowance: int = 4096
     timeout_seconds: float = 600.0
     max_retries: int = 2
+    openai_monthly_limit_usd: float | None = None
+    google_monthly_limit_usd: float | None = None
+    google_credit_allowance_usd: float = 100.0
 
     def validate(self) -> None:
         import math
@@ -31,8 +35,20 @@ class Settings:
         if self.default_moderation not in ("auto", "low"):
             raise ValueError("Default moderation must be auto or low.")
         for value in (self.budget_warning_usd, self.monthly_budget_usd, self.timeout_seconds):
-            if not math.isfinite(value) or value <= 0:
+            if type(value) not in (int, float) or not math.isfinite(value) or value <= 0:
                 raise ValueError("Budget thresholds and timeout must be positive finite numbers.")
+        for limit in (self.openai_monthly_limit_usd, self.google_monthly_limit_usd):
+            if limit is not None and (
+                type(limit) not in (int, float) or not math.isfinite(limit) or limit < 0
+            ):
+                raise ValueError("Use a non-negative monthly limit or leave it unset.")
+        allowance = self.google_credit_allowance_usd
+        if type(allowance) not in (int, float) or not math.isfinite(allowance) or allowance < 0:
+            raise ValueError("Enter a non-negative monthly Google credit allowance.")
+        if type(self.spending_guard) is not bool:
+            raise ValueError("The combined spending guard must be on or off.")
+        if type(self.max_retries) is not int or type(self.reference_token_allowance) is not int:
+            raise ValueError("Retries and reference token allowances must be whole numbers.")
         if not 0 <= self.max_retries <= 3 or not 0 <= self.reference_token_allowance <= 1000000:
             raise ValueError("Retries must be 0–3; reference token allowance must be 0–1,000,000.")
 
@@ -47,13 +63,33 @@ class Config:
         self.data_dir.mkdir(parents=True, exist_ok=True)
         self.demo = demo
         self.credentials = Credentials(self.data_dir)
+        self.google_credentials = Credentials(self.data_dir, provider="google")
         self.timezone = ZoneInfo(os.getenv("WORKBENCH_TIMEZONE", "America/New_York"))
         self.settings_path = self.data_dir / "settings.json"
+        self._settings_lock = threading.Lock()
         self.settings = self.load_settings()
 
     @property
     def api_key(self) -> str | None:
-        return None if self.demo else self.credentials.key
+        return self.key_for("openai")
+
+    def credentials_for(self, provider: str) -> Credentials:
+        if provider == "openai":
+            return self.credentials
+        if provider == "google":
+            return self.google_credentials
+        raise ValueError("Unsupported image provider.")
+
+    def key_for(self, provider: str) -> str | None:
+        if self.demo:
+            return None
+        credentials = self.credentials_for(provider)
+        key = credentials.key
+        other = self.google_credentials if provider == "openai" else self.credentials
+        if key and key == other.key:
+            credentials.notice = "The providers have the same key. Set a separate key for each."
+            return None
+        return key
 
     def registry_path(self, name: str) -> Path:
         custom = self.root / "config" / f"{name}.json"
@@ -67,10 +103,13 @@ class Config:
 
     def save_settings(self, settings: Settings) -> None:
         settings.validate()
-        tmp = self.settings_path.with_suffix(".tmp")
-        tmp.write_text(json.dumps(asdict(settings), indent=2), encoding="utf-8")
-        tmp.replace(self.settings_path)
-        self.settings = settings
+        # Gradio can have overlapping save callbacks. The file and the active
+        # limits must always describe the same completed save.
+        with self._settings_lock:
+            tmp = self.settings_path.with_suffix(".tmp")
+            tmp.write_text(json.dumps(asdict(settings), indent=2), encoding="utf-8")
+            tmp.replace(self.settings_path)
+            self.settings = settings
 
 
 class JsonFormatter(logging.Formatter):
@@ -95,5 +134,5 @@ def configure_logging(data_dir: Path) -> None:
     logger.setLevel(logging.INFO)
     logger.handlers[:] = [handler]
     logger.propagate = False
-    for name in ("openai", "httpx", "httpcore"):
+    for name in ("openai", "google.genai", "google_genai", "httpx", "httpx2", "httpcore", "httpcore2"):
         logging.getLogger(name).setLevel(logging.WARNING)

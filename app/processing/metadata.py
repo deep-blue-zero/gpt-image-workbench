@@ -6,16 +6,21 @@ import io
 import json
 import re
 import xml.etree.ElementTree as ET
+from dataclasses import fields, replace
 from pathlib import Path
 
 from PIL import Image
 
-from app.processing.images import inspect_bytes, read_reference
+from app.models.spec import GenerationSpec, GoogleOptions
+from app.processing.images import MAX_IMAGE_BYTES, inspect_bytes, read_reference
 from app.storage.security import sanitize
 
 MAX_METADATA_TEXT = 262_144
 MAX_METADATA_TOTAL = 1_048_576
-PORTABLE_SCHEMA = "gpt-image-workbench/1"
+LEGACY_PORTABLE_SCHEMA = "gpt-image-workbench/1"
+PORTABLE_SCHEMA = "gpt-image-workbench/2"
+GOOGLE_FIELDS = ("prompt", "model", "google")
+GOOGLE_OPTIONS = tuple(field.name for field in fields(GoogleOptions))
 FIELDS = (
     "prompt",
     "model",
@@ -100,6 +105,10 @@ def normalize(field, value, registry):
     if field == "prompt":
         if not value.strip() or len(value) > 32000:
             raise ValueError("must contain 1–32,000 characters")
+        try:
+            value.encode("utf-8")
+        except UnicodeEncodeError:
+            raise ValueError("must contain valid Unicode") from None
         return value
     choices = {
         "model": registry.models,
@@ -118,6 +127,7 @@ class MetadataReader:
     def __init__(self, registry):
         self.registry = registry
         self.values, self.sources, self.invalid, self.notes = {}, {}, {}, []
+        self.provider, self.operation = None, None
         self.total = 0
 
     def note(self, text):
@@ -178,6 +188,70 @@ class MetadataReader:
                     self.mapping(item, source, depth + 1)
                 elif isinstance(item, str):
                     self.document(item, source, depth + 1)
+
+    def workbench(self, spec, provider, operation, source):
+        """Import only form settings. A file cannot supply references or a remote conversation."""
+        if "prompt" in spec:
+            self.add("prompt", spec["prompt"], source)
+        if operation not in ("generate", "edit"):
+            self.invalid["operation"] = "Unknown image operation."
+            return
+        self.operation = operation
+        if provider not in ("openai", "google") or spec.get("provider", provider) != provider:
+            self.invalid["provider"] = "Unknown or conflicting provider."
+            return
+        self.provider = provider
+        self.add("model", spec.get("model"), source)
+        model = self.values.get("model")
+        if not model:
+            return
+        if self.registry.get(model).get("provider", "openai") != provider:
+            self.invalid["provider"] = "Recorded provider and model do not match."
+            return
+        if provider == "openai":
+            if spec.get("google") is not None:
+                self.invalid["provider"] = "Google settings cannot be applied to an OpenAI model."
+                return
+            for field in FIELDS:
+                if field in spec and field not in ("prompt", "model"):
+                    self.add(field, spec[field], source)
+            return
+        options = spec.get("google")
+        if not isinstance(options, dict) or set(options) != set(GOOGLE_OPTIONS):
+            self.invalid["google"] = "Incomplete or unrecognized Google settings."
+            return
+        if type(options["grounding"]) is not bool or options["conversation"] not in (
+            "off",
+            "start",
+            "continue",
+        ):
+            self.invalid["google"] = "Invalid Google settings."
+            return
+        # Search and remote history require independent consent. Validate only
+        # the importable controls, even if the source had these options enabled.
+        restored = {**options, "grounding": False, "conversation": "off"}
+        try:
+            # Validate operation-specific capabilities without looking up untrusted parent IDs.
+            candidate = GenerationSpec.for_google(
+                self.values.get("prompt", "Image"),
+                model=model,
+                options=GoogleOptions(**restored),
+                reference_ids=("0" * 32,) if operation == "edit" else (),
+            )
+            # A file may also contain explicit OpenAI-only options. Do not
+            # silently discard them while constructing a Google request.
+            extras = {key: spec[key] for key in FIELDS if key in spec and key not in ("prompt", "model")}
+            self.registry.validate(replace(candidate, **extras))
+        except (ValueError, TypeError):
+            self.invalid["google"] = "These Google settings are unsupported for the recorded model."
+            return
+        if options["grounding"] or options["conversation"] != "off":
+            self.note(
+                "The original used Google Search or stored conversation history. "
+                "Neither is enabled on import."
+            )
+        self.values["google"] = restored
+        self.sources["google"] = source
 
     def document(self, text, source, depth=0):
         if depth > 8:
@@ -251,14 +325,20 @@ class MetadataReader:
 
 
 def recover_image_metadata(path: Path, repository, registry):
-    raw = read_reference(path, 50_000_000)
+    raw = read_reference(path, MAX_IMAGE_BYTES + 1)
     info = inspect_bytes(raw)
     reader = MetadataReader(registry)
     matched = repository.generated_image_by_hash(info.sha256)
     if matched:
-        reader.mapping(matched["request"]["spec"], "Saved request (exact image bytes)")
+        spec = sanitize(matched["request"], for_export=True)["spec"]
+        reader.workbench(
+            spec,
+            matched["request"]["provider"],
+            spec.get("operation", "generate"),
+            "Saved request (exact image bytes)",
+        )
         source = "Saved workbench request — exact image-byte match"
-        if matched["request"]["spec"].get("operation") == "edit":
+        if reader.operation == "edit":
             reader.note(
                 "This image came from an edit. Select its desired references in Edit/Image to Image; this import restores the prompt and controls."
             )
@@ -272,17 +352,28 @@ def recover_image_metadata(path: Path, repository, registry):
                     portable = json.loads(portable_text)
                 except (ValueError, RecursionError):
                     pass
-            if (
-                isinstance(portable, dict)
-                and portable.get("schema") == PORTABLE_SCHEMA
-                and isinstance(portable.get("spec"), dict)
-            ):
+            if portable_text is not None and not isinstance(portable, dict):
+                source = "Embedded workbench settings"
+                reader.invalid["schema"] = "Workbench settings are malformed or exceed the inspection limit."
+            elif isinstance(portable, dict) and "schema" in portable:
                 # The versioned record preserves exact Unicode/whitespace and requested size.
                 # Its companion infotext is for other tools and may be interpreted differently.
-                reader.mapping(portable["spec"], "Embedded workbench settings")
                 source = "Embedded workbench settings — database not required"
-                reader.note("Settings were embedded by the workbench; they are not provider-signed metadata.")
-                if portable.get("operation") == "edit":
+                version = portable["schema"]
+                if version in (LEGACY_PORTABLE_SCHEMA, PORTABLE_SCHEMA) and isinstance(
+                    portable.get("spec"), dict
+                ):
+                    provider = "openai" if version == LEGACY_PORTABLE_SCHEMA else portable.get("provider")
+                    reader.workbench(
+                        portable["spec"],
+                        provider,
+                        portable.get("operation", "generate"),
+                        "Embedded workbench settings",
+                    )
+                else:
+                    reader.invalid["schema"] = "Unsupported or malformed Workbench settings."
+                reader.note("Anyone can modify embedded settings. Review them before applying.")
+                if reader.operation == "edit":
                     reader.note(
                         "This image came from an edit. Select its references separately in Edit/Image to Image; reference images are not embedded."
                     )
@@ -297,6 +388,10 @@ def recover_image_metadata(path: Path, repository, registry):
                             reader.embedded(name, tags[tag])
             except (ValueError, OSError, SyntaxError):
                 reader.note("Some EXIF metadata could not be read.")
+    if reader.provider is None and "model" in reader.values:
+        reader.provider = registry.get(reader.values["model"]).get("provider", "openai")
+        if reader.provider == "google":
+            reader.invalid["google"] = "No validated Google settings were found. Recover the prompt only."
     if not reader.values:
         reader.note(
             "No usable prompt or generation settings were found. Try the original downloaded image; screenshots and clipboard copies often omit metadata."
@@ -304,11 +399,13 @@ def recover_image_metadata(path: Path, repository, registry):
     reader.note(
         "Missing fields keep their current form values. File dimensions describe the image, not necessarily the originally requested size."
     )
-    reader.note("Metadata inspection is local. No image generation or OpenAI verification request is sent.")
+    reader.note("Metadata inspection is local. Nothing is sent to a provider.")
     return sanitize(
         {
             "path": str(path.resolve()),
             "source": source,
+            "provider": reader.provider,
+            "operation": reader.operation,
             "file": {
                 "name": path.name,
                 "width": info.width,
@@ -318,9 +415,14 @@ def recover_image_metadata(path: Path, repository, registry):
             },
             "fields": reader.values,
             "field_sources": reader.sources,
-            "missing": [field for field in FIELDS if field not in reader.values],
+            "missing": [
+                field
+                for field in (GOOGLE_FIELDS if reader.provider == "google" else FIELDS)
+                if field not in reader.values
+            ],
             "invalid_fields": reader.invalid,
             "notes": reader.notes,
             "saved_image_id": matched["id"] if matched else None,
-        }
+        },
+        for_export=True,
     )

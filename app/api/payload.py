@@ -20,6 +20,8 @@ def reference_file_part(source: BinaryIO) -> tuple[str, BinaryIO, str]:
 
 def build_payload(spec: GenerationSpec, registry: Registry) -> dict[str, Any]:
     registry.validate(spec)
+    if spec.provider != "openai":
+        raise ValueError("The OpenAI Images endpoint requires an OpenAI request.")
     payload: dict[str, Any] = {
         "model": spec.model,
         "prompt": spec.prompt,

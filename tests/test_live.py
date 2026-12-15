@@ -22,6 +22,8 @@ from app.storage.repository import Repository
 
 @pytest.mark.live
 def test_live_single_image():
+    if os.getenv("WORKBENCH_RUN_GOOGLE_LIVE"):
+        pytest.skip("Clear the Google live opt-in to enable the separate OpenAI smoke test.")
     config = Config(data_dir=Path(os.getenv("WORKBENCH_LIVE_DATA_DIR", ".validation/live")))
     if not config.api_key:
         pytest.fail("Live test explicitly enabled but OPENAI_API_KEY is unavailable.")

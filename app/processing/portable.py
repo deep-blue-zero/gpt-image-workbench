@@ -10,21 +10,37 @@ import zlib
 from PIL import Image
 
 from app.processing.images import inspect_bytes
-from app.processing.metadata import FIELDS, PORTABLE_SCHEMA
+from app.processing.metadata import FIELDS, GOOGLE_OPTIONS, LEGACY_PORTABLE_SCHEMA, PORTABLE_SCHEMA
 from app.storage.security import sanitize
 
 PNG_SIGNATURE = b"\x89PNG\r\n\x1a\n"
 
 
 def portable_record(record: dict) -> dict:
-    spec = record.get("request", {}).get("spec")
+    request = sanitize(record.get("request") or {}, for_export=True)
+    spec = request.get("spec")
     if not spec or not spec.get("prompt"):
         raise ValueError("This image has no saved generation request to embed.")
+    provider = request.get("provider", spec.get("provider", "openai"))
+    if provider == "google":
+        options = spec.get("google")
+        if not isinstance(options, dict) or not set(GOOGLE_OPTIONS) <= options.keys():
+            raise ValueError("This image has incomplete Google settings.")
+        settings = {
+            "prompt": spec["prompt"],
+            "model": spec["model"],
+            "google": {key: options[key] for key in GOOGLE_OPTIONS},
+        }
+    elif provider == "openai":
+        settings = {field: spec[field] for field in FIELDS if field in spec}
+    else:
+        raise ValueError("Unknown image provider.")
     return sanitize(
         {
             "schema": PORTABLE_SCHEMA,
             "software": "GPT Image Workbench",
-            "spec": {field: spec[field] for field in FIELDS if field in spec},
+            "provider": provider,
+            "spec": settings,
             "operation": spec.get("operation", "generate"),
             "reference_count": len(spec.get("reference_ids", [])),
             "references_included": False,
@@ -36,13 +52,33 @@ def portable_record(record: dict) -> dict:
                 "height": record["height"],
             },
             "notice": "Settings added by GPT Image Workbench. Use the unchanged original for provider provenance verification.",
-        }
+        },
+        for_export=True,
     )
+
+
+def matches_portable_record(saved, payload: dict) -> bool:
+    """Preserve compatible installed v1 copies when opening an existing library."""
+    if isinstance(saved, dict) and saved.get("schema") == LEGACY_PORTABLE_SCHEMA:
+        saved = {**saved, "schema": PORTABLE_SCHEMA, "provider": "openai"}
+    return saved == payload
 
 
 def parameters_text(payload: dict) -> str:
     """Common infotext layout, with only real API controls (no invented SD fields)."""
     spec = payload["spec"]
+    if options := spec.get("google"):
+        values = {
+            "Model": spec["model"],
+            "Aspect ratio": options["aspect_ratio"],
+            "Image size": options["image_size"],
+            "Task": options["task"],
+            "Background": options["background"],
+            "Software": "GPT Image Workbench",
+        }
+        if options["thinking_level"] is not None:
+            values["Thinking level"] = options["thinking_level"]
+        return spec["prompt"] + "\n" + ", ".join(f"{key}: {value}" for key, value in values.items())
     values = {
         "Size": f"{spec['width']}x{spec['height']}",
         "Model": spec["model"],
@@ -66,7 +102,7 @@ def text_chunk(key: str, value: str) -> bytes:
 
 
 def embed_png_metadata(raw: bytes, fields: dict[str, str]) -> bytes:
-    """Insert text without re-encoding PNG pixels or discarding other chunks."""
+    """Replace untrusted text and EXIF while retaining PNG pixels and provenance chunks."""
     if not raw.startswith(PNG_SIGNATURE):
         raise ValueError("Expected a PNG image.")
     result = [PNG_SIGNATURE]
@@ -77,12 +113,10 @@ def embed_png_metadata(raw: bytes, fields: dict[str, str]) -> bytes:
         if end > len(raw):
             raise ValueError("Truncated PNG chunk.")
         kind = raw[offset + 4 : offset + 8]
-        data = raw[offset + 8 : end - 4]
         if kind == b"IDAT" and not inserted:
             result.extend(text_chunk(key, value) for key, value in fields.items())
             inserted = True
-        key = data.split(b"\x00", 1)[0].decode("latin-1") if kind in (b"tEXt", b"zTXt", b"iTXt") else None
-        if key not in fields:
+        if kind not in (b"tEXt", b"zTXt", b"iTXt", b"eXIf"):
             result.append(raw[offset:end])
         offset = end
         if kind == b"IEND":
@@ -103,6 +137,7 @@ def portable_png(raw: bytes, record: dict) -> bytes:
         with Image.open(io.BytesIO(raw)) as image:
             if image.mode not in ("RGB", "RGBA", "L", "LA", "P", "I;16"):
                 image = image.convert("RGB")
+            image.info.pop("exif", None)
             output = io.BytesIO()
             image.save(output, format="PNG")
             raw = output.getvalue()
