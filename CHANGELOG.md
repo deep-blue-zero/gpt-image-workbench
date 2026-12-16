@@ -1,5 +1,27 @@
 # Changelog
 
+## 0.3.0 — Unreleased
+
+- Generate and edit images with six Google Gemini (Nano Banana) models alongside
+  OpenAI GPT Image. Each provider has its own key, model controls and settings.
+- Send a Gallery original to either provider for the next edit. Follow parent
+  links and compare results at native resolution using the same prompt and
+  ordered references. Export experiments as JSON or CSV.
+- Use supported Google controls for transparency, layers, segmentation and
+  stored conversations. Optional Google Search results appear in a temporary view.
+- Submit supported jobs to either provider's Batch API. Resume tracking after
+  restart and import partial results without duplicating images or charges.
+- Review estimated costs and reported usage by provider. Set separate or
+  combined monthly limits and an editable local Google credit allowance.
+- Upgrade existing libraries automatically and read older portable PNG settings.
+  Back up your library before upgrading. The Windows data folder stays the same.
+- Bundle both SDKs in the Windows installer and portable ZIP. Verify both
+  downloads against the checksum manifest before package smoke tests.
+
+Google generation and both hosted Batch workflows have offline test coverage.
+Live acceptance, delivery and billing remain unverified. See the
+[qualification matrix](docs/TESTING.md) and [Windows notes](packaging/windows/RELEASE-NOTES.md).
+
 ## 0.2.2 — 2026-11-17
 
 - Add **Settings → Restart Workbench** to source, installed, and portable launches.
