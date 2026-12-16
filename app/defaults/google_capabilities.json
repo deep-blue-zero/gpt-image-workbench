@@ -1,0 +1,128 @@
+{
+  "verified_on": "2026-12-13",
+  "provider": "google",
+  "api_version": "v1beta",
+  "qualification": "offline contract tests only",
+  "recommended_model": "gemini-nano-banana-3",
+  "sources": [
+    "https://ai.google.dev/gemini-api/docs/image-generation",
+    "https://ai.google.dev/gemini-api/docs/interactions#supported-models-agents",
+    "https://ai.google.dev/gemini-api/docs/file-input-methods",
+    "https://ai.google.dev/gemini-api/docs/batch-api",
+    "https://ai.google.dev/gemini-api/docs/models",
+    "https://ai.google.dev/gemini-api/docs/api-key"
+  ],
+  "notes": "Workbench limits prompts to 32,000 characters and inline inputs to a 100 MB encoded payload. The three-reference limit on the original model follows Google's recommendation. Single-tier models use their documented default. Stored history is opt-in on listed Interactions models only.",
+  "families": {
+    "google-image": {
+      "provider": "google",
+      "snapshot": null,
+      "endpoints": ["generate", "edit"],
+      "batch_endpoints": ["generate", "edit"],
+      "standard_api": "generateContent",
+      "batch_api": "batchGenerateContent",
+      "max_prompt_chars": 32000,
+      "max_references": 14,
+      "max_reference_bytes": 75000000,
+      "max_payload_bytes": 100000000,
+      "max_batch_bytes": 2000000000,
+      "aspect_ratios": ["auto", "1:1", "2:3", "3:2", "3:4", "4:3", "4:5", "5:4", "9:16", "16:9", "21:9"],
+      "image_sizes": ["1K"],
+      "thinking_levels": [],
+      "backgrounds": ["auto"],
+      "grounding": false,
+      "conversation": false,
+      "tasks": ["image"]
+    },
+    "google-wide": {
+      "extends": "google-image",
+      "aspect_ratios": ["auto", "1:1", "2:3", "3:2", "3:4", "4:3", "4:5", "5:4", "9:16", "16:9", "21:9", "1:4", "4:1", "1:8", "8:1"],
+      "image_sizes": ["1K", "2K", "4K"],
+      "thinking_levels": ["minimal", "medium", "high"],
+      "grounding": true
+    },
+    "gemini-nano-banana-3": {
+      "extends": "google-wide",
+      "standard_api": "interactions",
+      "conversation": true,
+      "image_sizes": ["1K", "2K", "4K", "8K"],
+      "backgrounds": ["auto", "opaque", "transparent"],
+      "tasks": ["image", "layers", "segment", "segmentation_map", "depth", "normals"],
+      "input_token_limit": 131072,
+      "output_token_limit": 65536
+    },
+    "gemini-nano-banana-2.1": {
+      "extends": "google-wide",
+      "input_token_limit": 131072,
+      "output_token_limit": 32768
+    },
+    "gemini-3-pro-image": {
+      "extends": "google-image",
+      "standard_api": "interactions",
+      "conversation": true,
+      "grounding": true,
+      "image_sizes": ["1K", "2K", "4K"],
+      "input_token_limit": 65536,
+      "output_token_limit": 32768
+    },
+    "gemini-3.1-flash-lite-image": {
+      "extends": "google-image",
+      "thinking_levels": ["minimal", "high"],
+      "input_token_limit": 65536,
+      "output_token_limit": 4096
+    },
+    "gemini-3.1-flash-image": {
+      "extends": "google-wide",
+      "standard_api": "interactions",
+      "conversation": true,
+      "image_sizes": ["512", "1K", "2K", "4K"],
+      "thinking_levels": ["minimal", "high"],
+      "input_token_limit": 131072,
+      "output_token_limit": 32768
+    },
+    "gemini-2.5-flash-image": {
+      "extends": "google-image",
+      "max_references": 3,
+      "input_token_limit": 65536,
+      "output_token_limit": 32768
+    }
+  },
+  "models": {
+    "gemini-nano-banana-3": {
+      "family": "gemini-nano-banana-3",
+      "label": "Nano Banana 3",
+      "description": "Recommended if available. Native alpha, layer and perception workflows, configurable thinking, and up to 8K.",
+      "source": "https://ai.google.dev/gemini-api/docs/models/gemini-nano-banana-3"
+    },
+    "gemini-nano-banana-2.1": {
+      "family": "gemini-nano-banana-2.1",
+      "label": "Nano Banana 2.1",
+      "description": "Up to 4K, panoramic aspect ratios and three thinking levels. Use images for follow-up edits.",
+      "source": "https://ai.google.dev/gemini-api/docs/models/gemini-nano-banana-2.1"
+    },
+    "gemini-3-pro-image": {
+      "family": "gemini-3-pro-image",
+      "label": "Nano Banana Pro",
+      "description": "Detailed generation and editing up to 4K. The model manages thinking.",
+      "source": "https://ai.google.dev/gemini-api/docs/models/gemini-3-pro-image"
+    },
+    "gemini-3.1-flash-lite-image": {
+      "family": "gemini-3.1-flash-lite-image",
+      "label": "Nano Banana 2 Lite",
+      "description": "Fixed 1K output. Optimized for one input and simple edits. Multiple references can reduce consistency.",
+      "source": "https://ai.google.dev/gemini-api/docs/models/gemini-3.1-flash-lite-image"
+    },
+    "gemini-3.1-flash-image": {
+      "family": "gemini-3.1-flash-image",
+      "label": "Nano Banana 2",
+      "description": "512px to 4K output, panoramic formats and two thinking levels.",
+      "source": "https://ai.google.dev/gemini-api/docs/models/gemini-3.1-flash-image"
+    },
+    "gemini-2.5-flash-image": {
+      "family": "gemini-2.5-flash-image",
+      "label": "Original Nano Banana",
+      "description": "Fixed 1K output. The workbench follows Google's recommendation of up to three input images.",
+      "source": "https://ai.google.dev/gemini-api/docs/models/gemini-2.5-flash-image"
+    }
+  }
+}

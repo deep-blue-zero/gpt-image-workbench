@@ -16,6 +16,7 @@ from starlette.background import BackgroundTask
 from starlette.responses import JSONResponse
 
 from app.config import Config, configure_logging
+from app.grounding import register_search_route
 from app.lifecycle import RestartTarget
 from app.main import InstanceLock
 
@@ -116,6 +117,8 @@ class DesktopServer:
     def register_lifecycle_routes(self):
         port = urlsplit(self.url).port
         local_origins = {self.url, f"http://localhost:{port}"}
+
+        register_search_route(self.ui.app, self.workbench, local_origins)
 
         @self.ui.app.get("/workbench/instance", include_in_schema=False)
         def identity():

@@ -25,6 +25,9 @@ jobs:
       contents: write
     env:
       OPENAI_API_KEY: ""
+      GEMINI_API_KEY: ""
+      GOOGLE_API_KEY: ""
+      WORKBENCH_RUN_GOOGLE_LIVE: ""
       WORKBENCH_RUN_LIVE: ""
       GRADIO_ANALYTICS_ENABLED: "False"
       HF_HUB_DISABLE_TELEMETRY: "1"

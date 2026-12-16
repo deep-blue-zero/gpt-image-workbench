@@ -1,7 +1,7 @@
 {
   "version": "2026-11-05-image-2.6-standard",
   "currency": "USD",
-  "verified_on": "2026-11-05",
+  "verified_on": "2026-12-13",
   "source": "https://developers.openai.com/api/docs/pricing",
   "calculator_source": "https://developers.openai.com/api/docs/guides/image-generation",
   "calculator_asset": "https://developers.openai.com/_astro/GptImageTokenCalculator.react.DcSj7WaD.js",

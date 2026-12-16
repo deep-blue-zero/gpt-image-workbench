@@ -61,8 +61,10 @@ def _serve(args, stopping):
         print(f"GPT Image Workbench: {url}", flush=True)
         print(
             "API disabled (demo mode)."
-            if not config.api_key
-            else "API key detected. Paid calls require UI confirmation.",
+            if config.demo
+            else "API key detected. Paid calls require UI confirmation."
+            if config.api_key or config.key_for("google")
+            else "No keys detected. Connect a provider in the UI or use offline features.",
             flush=True,
         )
         if not args.no_browser and not args.restarted_from:

@@ -35,6 +35,8 @@ def pytest_collection_modifyitems(config, items):
 @pytest.fixture
 def config(tmp_path, monkeypatch):
     monkeypatch.delenv("OPENAI_API_KEY", raising=False)
+    monkeypatch.delenv("GEMINI_API_KEY", raising=False)
+    monkeypatch.delenv("GOOGLE_API_KEY", raising=False)
     return Config(root=tmp_path, data_dir=tmp_path / "data")
 
 

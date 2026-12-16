@@ -4,13 +4,13 @@ import logging
 import random
 import threading
 from contextlib import ExitStack
-from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable
 
 import httpx
 from openai import OpenAI
 
+from app.api.contracts import APIResult as APIResult
 from app.api.errors import WorkbenchError, classify_error, provider_error_body, provider_error_fields
 from app.api.payload import build_payload, reference_file_part
 from app.config import Settings
@@ -18,13 +18,6 @@ from app.models.capabilities import Registry
 from app.models.spec import GenerationSpec
 
 logger = logging.getLogger("workbench")
-
-
-@dataclass
-class APIResult:
-    body: dict[str, Any]
-    request_id: str | None
-    attempts: int
 
 
 class ImageAPI:
@@ -81,13 +74,15 @@ class ImageAPI:
                                 "filesystem",
                                 "Could not read an edit reference. Check its file and permissions. No request was submitted.",
                             ) from exc
-                        # Public SDK extension, because 2.54's edit signature lacks documented moderation.
-                        # New quality values are serialized as ordinary strings; no SDK types are patched.
-                        on_attempt(attempt)
-                        response = self.client.images.with_raw_response.edit(**kwargs)
-                    else:
-                        on_attempt(attempt)
-                        response = self.client.images.with_raw_response.generate(**kwargs)
+                    raw = self.client.images.with_raw_response
+                    submit = raw.edit if spec.operation == "edit" else raw.generate
+                    on_attempt(attempt)
+                    # Recording the attempt can wait on the library writer lock.
+                    if cancel.is_set():
+                        raise WorkbenchError(
+                            "cancelled", "Locally queued request cancelled before submission."
+                        )
+                    response = submit(**kwargs)
                     request_id = response.headers.get("x-request-id")
                     parsed = response.parse()
                     if not spec.stream:

@@ -4,6 +4,7 @@ import base64
 import csv
 import json
 from dataclasses import replace
+from uuid import uuid4
 
 import pytest
 
@@ -57,7 +58,7 @@ def test_decode_original_bytes(png_bytes):
 def test_persistence_restart_parent_export_and_secrets(
     config, registry, repo, png_bytes, api_body, monkeypatch
 ):
-    key = "sk-do-not-record-this-secret-value-1234567890"
+    key = "sk-" + uuid4().hex
     monkeypatch.setenv("OPENAI_API_KEY", key)
     spec = GenerationSpec(prompt="=1+1\n桜の道", quality="max", moderation="low")
     costs = CostEngine(config.registry_path("pricing"), registry)

@@ -4,14 +4,17 @@ import html
 import os
 import subprocess
 import sys
+from collections import defaultdict
+from dataclasses import replace
 from pathlib import Path
 
 import gradio as gr
 
-from app.config import Settings
+from app.api.google import effective_prompt
 from app.experiments import Run, matrix
 from app.models.spec import GenerationSpec
 from app.service import Workbench
+from app.storage.security import sanitize
 from app.ui.batch_jobs import build_batch_jobs
 from app.ui.components import (
     COMPLEXITY_CHOICES,
@@ -21,30 +24,54 @@ from app.ui.components import (
     form_values,
     generation_form,
     make_spec,
+    sample_count,
     whole,
 )
 from app.ui.connection import build_connection, connection_status
 from app.ui.desktop import show_in_explorer
-from app.ui.views import moderation_view, native_view, plan_rows, plan_summary, usage_dashboard
+from app.ui.google_controls import PROVIDERS, google_mode_updates
+from app.ui.search import build_search_preview
+from app.ui.views import (
+    moderation_view,
+    money,
+    native_view,
+    plan_rows,
+    plan_summary,
+    planned_images,
+    reported_counts,
+    reported_result,
+    usage_dashboard,
+)
 
 PLAN_HEADERS = [
     "Req.",
     "Config",
     "Sample",
-    "Model",
+    "Provider / model",
     "Requested size",
     "Quality",
     "Complexity",
     "Moderation",
-    "Images",
+    "Visual thinking",
+    "Task",
+    "Planned images",
     "Est. USD",
     "Prompt preview",
 ]
-PLAN_WIDTHS = [55, 65, 70, 275, 130, 90, 115, 110, 70, 110, 250]
+PLAN_WIDTHS = [55, 65, 70, 320, 140, 90, 115, 110, 120, 120, 120, 110, 250]
+
+
+def independent_runs(specs: list[GenerationSpec], count: int) -> list[Run]:
+    if not 1 <= count <= 100:
+        raise ValueError("Repetitions must be 1–100.")
+    return [
+        Run(spec, config, sample) for config, spec in enumerate(specs, 1) for sample in range(1, count + 1)
+    ]
 
 
 def build_ui(workbench: Workbench, *, instance_id: str | None = None) -> gr.Blocks:
     models = list(workbench.registry.models)
+    openai_models = workbench.registry.models_for("openai")
 
     def prompt_choices() -> list[tuple[str, str]]:
         return [
@@ -53,7 +80,10 @@ def build_ui(workbench: Workbench, *, instance_id: str | None = None) -> gr.Bloc
 
     def image_choices() -> list[tuple[str, str]]:
         return [
-            (f"{i['id'][:10]} · {i['width']}×{i['height']} · {i['kind']}", i["id"])
+            (
+                f"{i['id'][:10]} · {i['width']}×{i['height']} · {(i.get('spec') or {}).get('model', i['kind'])}",
+                i["id"],
+            )
             for i in workbench.repo.images()
         ]
 
@@ -63,11 +93,17 @@ def build_ui(workbench: Workbench, *, instance_id: str | None = None) -> gr.Bloc
         ]
 
     def preview_result(plan):
+        runs = []
+        for run in plan.runs:
+            item = run.to_dict()
+            if run.spec.google and run.spec.google.task != "image":
+                item["effective_prompt"] = effective_prompt(run.spec)
+            runs.append(item)
         return (
             plan.id,
             plan_summary(plan, workbench),
             plan_rows(plan),
-            {"processing_mode": plan.processing_mode, "runs": [r.to_dict() for r in plan.runs]},
+            sanitize({"processing_mode": plan.processing_mode, "runs": runs}, for_export=True),
             False,
         )
 
@@ -88,17 +124,28 @@ def build_ui(workbench: Workbench, *, instance_id: str | None = None) -> gr.Bloc
 
     def preview_generate(mode, *values):
         try:
-            return preview_result(workbench.prepare("Generation", [Run(make_spec(values), 1, 1)], mode))
+            runs = independent_runs([make_spec(values)], sample_count(values))
+            return preview_result(workbench.prepare("Generation", runs, mode))
         except (ValueError, OSError) as exc:
-            raise gr.Error(str(exc)) from exc
+            raise gr.Error(str(exc), print_exception=False) from None
+
+    def capture_edit(files, values, *, provider=None):
+        # The parent stays in session state. Only extra uploads travel through Gradio's cache.
+        controls = values[: len(edit.inputs)]
+        source_id = values[-1] if len(values) > len(controls) else None
+        spec = make_spec(controls, operation="edit", provider=provider)
+        if spec.google and spec.google.conversation == "continue" and not source_id:
+            raise ValueError("Choose the saved Google source in Gallery to continue its conversation.")
+        references = workbench.import_references(files, spec.model, source_id=source_id)
+        return replace(spec, reference_ids=references)
 
     def preview_edit(mode, files, *values):
         try:
-            references = workbench.import_references(files, values[0])
-            spec = make_spec(values, operation="edit", references=references)
-            return preview_result(workbench.prepare("Image edit", [Run(spec, 1, 1)], mode))
+            spec = capture_edit(files, values)
+            runs = independent_runs([spec], sample_count(values[: len(edit.inputs)]))
+            return preview_result(workbench.prepare("Image edit", runs, mode))
         except (ValueError, OSError) as exc:
-            raise gr.Error(str(exc)) from exc
+            raise gr.Error(str(exc), print_exception=False) from None
 
     with gr.Blocks(title="GPT Image Workbench", analytics_enabled=False) as demo:
         gr.HTML(
@@ -110,18 +157,19 @@ def build_ui(workbench: Workbench, *, instance_id: str | None = None) -> gr.Bloc
         processing_mode = gr.Radio(
             [
                 ("Standard — immediate requests", "standard"),
-                ("Official Batch — 50% token rates, up to 24 hours", "batch"),
+                ("Official Batch — provider-hosted, asynchronous", "batch"),
             ],
             value="standard",
             label="Processing mode",
-            info="Applies to new previews in Generate, Edit, Compare and reruns. Review the mode and cost before submitting.",
+            info="Applies to all new previews. Google Batch supports standard image tasks with automatic background, no Search and no conversation history.",
         )
         with gr.Row():
-            status = gr.Markdown("Ready. No request submitted.", elem_classes="status-panel")
-            cancel_button = gr.Button("Cancel remaining requests", variant="stop", scale=0)
+            status = gr.Markdown("Ready. No request submitted.", elem_id="workbench-status")
+            cancel_button = gr.Button("Cancel remaining local requests", variant="stop", scale=0)
         cancel_notice = gr.Markdown()
         with gr.Accordion("Latest request: provider moderation details", open=False):
             latest_moderation = gr.HTML(moderation_view(None))
+        latest_response = gr.HTML(visible=False)
         cancel_button.click(workbench.cancel, outputs=cancel_notice, queue=False, api_visibility="private")
         poll_state = gr.State(((), None))
 
@@ -129,7 +177,8 @@ def build_ui(workbench: Workbench, *, instance_id: str | None = None) -> gr.Bloc
             with gr.Tab("Generate", id="generate"):
                 with gr.Row():
                     with gr.Column(scale=5):
-                        generate = generation_form(workbench)
+                        generate = generation_form(workbench, processing_mode)
+                        search = build_search_preview(workbench, generate, processing_mode)
                         with gr.Accordion("Prompt library & history", open=False):
                             prompt_name = gr.Textbox(label="Prompt name", value="Anime illustration study")
                             with gr.Row():
@@ -147,7 +196,8 @@ def build_ui(workbench: Workbench, *, instance_id: str | None = None) -> gr.Bloc
                             gr.Markdown(
                                 "Specify subject and composition, then linework, shading, palette, lighting, and background. "
                                 "For references, identify each image's role and what must stay unchanged. Japanese and other Unicode text "
-                                "is preserved. [Official prompting guide](https://developers.openai.com/api/docs/guides/image-prompting)."
+                                "is preserved. [OpenAI guide](https://developers.openai.com/api/docs/guides/image-prompting) · "
+                                "[Gemini guide](https://ai.google.dev/gemini-api/docs/image-generation)."
                             )
                     with gr.Column(scale=7):
                         gen_plan = gr.State()
@@ -175,7 +225,7 @@ def build_ui(workbench: Workbench, *, instance_id: str | None = None) -> gr.Bloc
                         gen_reveal = gr.Button("Show in Explorer", interactive=False)
                         gen_reveal_notice = gr.Markdown("Select an output, or use the newest result.")
                         partial_preview = gr.Image(
-                            label="Temporary streamed preview — not a saved final image",
+                            label="Temporary OpenAI streaming preview",
                             interactive=False,
                             height=240,
                         )
@@ -237,13 +287,18 @@ def build_ui(workbench: Workbench, *, instance_id: str | None = None) -> gr.Bloc
 
             with gr.Tab("Edit/Image to Image", id="edit"):
                 gr.Markdown(
-                    "Upload source/reference images in order. The first image is the saved parent; all references are recorded. "
-                    "Original files are preserved. Edits are generative and are not deterministic upscaling."
+                    "Choose a source in Gallery or upload images in order. The first image is the parent. "
+                    "Switch providers for a new edit using the original bytes and your instruction. Only a compatible "
+                    "Google source can continue a stored conversation."
                 )
                 with gr.Row():
                     with gr.Column(scale=5):
+                        edit_source_id = gr.State(None)
+                        with gr.Column(visible=False) as parent_panel:
+                            edit_parent = gr.Markdown()
+                            clear_parent = gr.Button("Remove gallery source")
                         edit_files = gr.File(
-                            label="Source and references (up to 16 PNG / JPEG / WebP files)",
+                            label="Source and references (PNG / JPEG / WebP)",
                             file_count="multiple",
                             file_types=[".png", ".jpg", ".jpeg", ".webp"],
                             type="filepath",
@@ -254,7 +309,7 @@ def build_ui(workbench: Workbench, *, instance_id: str | None = None) -> gr.Bloc
                         gr.Markdown(
                             "Drop more images into this box to append them. Drag file rows to change their order."
                         )
-                        edit = generation_form(workbench, editing=True)
+                        edit = generation_form(workbench, processing_mode, editing=True)
                     with gr.Column(scale=7):
                         edit_original = gr.Gallery(
                             label="Original references — scaled overview",
@@ -287,12 +342,9 @@ def build_ui(workbench: Workbench, *, instance_id: str | None = None) -> gr.Bloc
                         edit_output_selection = gr.State(None)
                         edit_reveal = gr.Button("Show in Explorer", interactive=False)
                         edit_reveal_notice = gr.Markdown("Select an output, or use the newest result.")
-                edit_files.change(
-                    lambda paths: paths or [], edit_files, edit_original, api_visibility="private"
-                )
                 edit_preview.click(
                     preview_edit,
-                    [processing_mode, edit_files, *edit.inputs],
+                    [processing_mode, edit_files, *edit.inputs, edit_source_id],
                     [edit_plan, edit_summary, edit_table, edit_json, edit_confirm],
                     api_visibility="private",
                 )
@@ -305,9 +357,8 @@ def build_ui(workbench: Workbench, *, instance_id: str | None = None) -> gr.Bloc
 
             with gr.Tab("Compare", id="compare"):
                 gr.Markdown(
-                    "Build a Cartesian matrix, or append selected configurations from Generate or Edit. "
-                    "Standard runs sequentially and stops on failure. Official Batch submits the whole plan to OpenAI; "
-                    "individual failures do not stop other remote requests. Repetitions are independent samples."
+                    "Compare the current OpenAI and Google settings, append individual configurations, or build an OpenAI matrix. "
+                    "Standard runs sequentially and stops on failure. Hosted Batch jobs can complete independently."
                 )
                 compare_plan = gr.State()
                 selected_runs = gr.State([])
@@ -316,8 +367,25 @@ def build_ui(workbench: Workbench, *, instance_id: str | None = None) -> gr.Bloc
                         compare_name = gr.Textbox(
                             label="Experiment name", value="Anime quality & resolution study"
                         )
+                        compare_repetitions = gr.Number(
+                            1,
+                            minimum=1,
+                            maximum=100,
+                            precision=0,
+                            label="Independent repetitions per configuration",
+                        )
+                        gr.Markdown(
+                            "### OpenAI and Google pair\n"
+                            "In Generate or Edit, switch providers to configure both models. The pair sends the "
+                            "same prompt and ordered reference images to both providers. For a close match, try "
+                            "1024×1024 and 1:1 at 1K. Resolution tiers are approximate. Quality, planning effort "
+                            "and visual thinking are model-specific."
+                        )
+                        pair_generate = gr.Button("Preview Generate pair", variant="primary")
+                        pair_edit = gr.Button("Preview Edit pair")
+                        gr.Markdown("### OpenAI matrix")
                         compare_models = gr.CheckboxGroup(
-                            models, value=[models[0]], label="Models / snapshots"
+                            openai_models, value=[openai_models[0]], label="Models / snapshots"
                         )
                         compare_sizes = gr.Textbox(
                             value="864x1536\n1440x2560\n2160x3840",
@@ -344,15 +412,11 @@ def build_ui(workbench: Workbench, *, instance_id: str | None = None) -> gr.Bloc
                         compare_prompts = gr.Textbox(
                             lines=7, label="Prompts — separate prompts with a line containing ---"
                         )
-                        with gr.Row():
-                            compare_repetitions = gr.Number(
-                                1, minimum=1, maximum=100, precision=0, label="Independent repetitions"
-                            )
-                            compare_n = gr.Number(
-                                1, minimum=1, maximum=10, precision=0, label="Images per request"
-                            )
+                        compare_n = gr.Number(
+                            1, minimum=1, maximum=10, precision=0, label="Images per request"
+                        )
                         gr.Markdown(
-                            "Matrix output: PNG, automatic background, no streaming. Use the selected-configuration list below for other controls."
+                            "The matrix requests PNGs with automatic background and no streaming. Use selected configurations for other controls."
                         )
                         compare_build = gr.Button("Preview matrix & estimated cost", variant="primary")
                         with gr.Accordion("Selected configurations", open=False):
@@ -364,11 +428,13 @@ def build_ui(workbench: Workbench, *, instance_id: str | None = None) -> gr.Bloc
                             clear_configs = gr.Button("Clear selected configurations")
                             selected_table = gr.Dataframe(
                                 headers=[
-                                    "Model",
+                                    "Provider / model",
                                     "Size",
                                     "Quality",
                                     "Complexity",
                                     "Moderation",
+                                    "Visual thinking",
+                                    "Task",
                                     "Images",
                                     "Prompt",
                                     "Operation",
@@ -387,7 +453,7 @@ def build_ui(workbench: Workbench, *, instance_id: str | None = None) -> gr.Bloc
                             compare_json = gr.JSON()
                         compare_confirm = gr.Checkbox(
                             False,
-                            label="I reviewed the entire matrix and authorize its total estimated API cost.",
+                            label="I reviewed every configuration and authorize the total estimated API cost.",
                         )
                         compare_submit = gr.Button("Run confirmed experiment sequentially", variant="primary")
                         compare_notice = gr.Markdown()
@@ -448,6 +514,50 @@ def build_ui(workbench: Workbench, *, instance_id: str | None = None) -> gr.Bloc
                 ]
                 compare_build.click(prepare_matrix, matrix_inputs, compare_outputs, api_visibility="private")
 
+                def prepare_pair(name, repetitions, mode, controls, *, editing=False, files=None):
+                    try:
+                        if editing:
+                            first = capture_edit(files, controls, provider="openai")
+                            controls = controls[: len(edit.inputs)]
+                        else:
+                            first = make_spec(controls, provider="openai")
+                        second = make_spec(
+                            controls,
+                            provider="google",
+                            operation=first.operation,
+                            references=first.reference_ids,
+                        )
+                        if second.google.task != "image" or second.google.conversation == "continue":
+                            raise ValueError(
+                                "For a matched pair, choose Edit image and turn off conversation continuation. "
+                                "Use Selected configurations to compare different instructions or histories."
+                            )
+                        runs = independent_runs([first, second], whole(repetitions, "Repetitions"))
+                        return preview_result(workbench.prepare(name, runs, mode))
+                    except (ValueError, OSError) as exc:
+                        raise gr.Error(str(exc), print_exception=False) from None
+
+                pair_inputs = [compare_name, compare_repetitions, processing_mode]
+
+                def preview_generate_pair(name, repetitions, mode, *controls):
+                    return prepare_pair(name, repetitions, mode, controls)
+
+                def preview_edit_pair(name, repetitions, mode, files, *controls):
+                    return prepare_pair(name, repetitions, mode, controls, editing=True, files=files)
+
+                pair_generate.click(
+                    preview_generate_pair,
+                    [*pair_inputs, *generate.inputs],
+                    compare_outputs,
+                    api_visibility="private",
+                )
+                pair_edit.click(
+                    preview_edit_pair,
+                    [*pair_inputs, edit_files, *edit.inputs, edit_source_id],
+                    compare_outputs,
+                    api_visibility="private",
+                )
+
                 def append_spec(values, spec):
                     try:
                         workbench.registry.validate(spec)
@@ -456,17 +566,19 @@ def build_ui(workbench: Workbench, *, instance_id: str | None = None) -> gr.Bloc
                         updated = values + [spec.to_dict()]
                         rows = [
                             [
-                                s["model"],
-                                f"{s['width']}x{s['height']}",
-                                s["quality"],
-                                s.get("complexity") or "model default",
-                                s["moderation"],
-                                s["n"],
-                                s["prompt"][:100],
-                                s["operation"],
-                                len(s["reference_ids"]),
+                                f"{PROVIDERS[s.provider]} · {s.model}",
+                                s.size,
+                                s.quality or "—",
+                                "—" if s.google else s.complexity or "model default",
+                                s.moderation or "—",
+                                (s.google.thinking_level or "model default") if s.google else "—",
+                                s.google.task if s.google else s.operation,
+                                planned_images(s),
+                                s.prompt[:100],
+                                s.operation,
+                                len(s.reference_ids),
                             ]
-                            for s in updated
+                            for s in map(GenerationSpec.from_dict, updated)
                         ]
                         return updated, rows, None, False
                     except ValueError as exc:
@@ -477,10 +589,7 @@ def build_ui(workbench: Workbench, *, instance_id: str | None = None) -> gr.Bloc
 
                 def append_edit(values, files, *controls):
                     try:
-                        references = workbench.import_references(files, controls[0])
-                        return append_spec(
-                            values, make_spec(controls, operation="edit", references=references)
-                        )
+                        return append_spec(values, capture_edit(files, controls))
                     except (ValueError, OSError) as exc:
                         raise gr.Error(str(exc)) from exc
 
@@ -492,7 +601,7 @@ def build_ui(workbench: Workbench, *, instance_id: str | None = None) -> gr.Bloc
                 )
                 append_edit_config.click(
                     append_edit,
-                    [selected_runs, edit_files, *edit.inputs],
+                    [selected_runs, edit_files, *edit.inputs, edit_source_id],
                     [selected_runs, selected_table, compare_plan, compare_confirm],
                     api_visibility="private",
                 )
@@ -504,14 +613,9 @@ def build_ui(workbench: Workbench, *, instance_id: str | None = None) -> gr.Bloc
 
                 def prepare_selected(name, values, repetitions, mode="standard"):
                     try:
-                        repeat_count = whole(repetitions, "Repetitions")
-                        if not 1 <= repeat_count <= 100:
-                            raise ValueError("Repetitions must be 1–100.")
-                        runs = [
-                            Run(GenerationSpec.from_dict(s), i, r)
-                            for i, s in enumerate(values, 1)
-                            for r in range(1, repeat_count + 1)
-                        ]
+                        runs = independent_runs(
+                            [GenerationSpec.from_dict(s) for s in values], whole(repetitions, "Repetitions")
+                        )
                         return preview_result(workbench.prepare(name, runs, mode))
                     except ValueError as exc:
                         raise gr.Error(str(exc)) from exc
@@ -534,6 +638,11 @@ def build_ui(workbench: Workbench, *, instance_id: str | None = None) -> gr.Bloc
 
             with gr.Tab("Gallery", id="gallery"):
                 with gr.Row():
+                    filter_provider = gr.Dropdown(
+                        [("All providers", ""), *((label, key) for key, label in PROVIDERS.items())],
+                        value="",
+                        label="Provider",
+                    )
                     filter_model = gr.Dropdown([("All models", ""), *models], value="", label="Model")
                     filter_quality = gr.Dropdown(
                         ["", "auto", "low", "medium", "high", "xhigh", "max"], value="", label="Quality"
@@ -620,12 +729,17 @@ def build_ui(workbench: Workbench, *, instance_id: str | None = None) -> gr.Bloc
                 with gr.Row():
                     open_viewer = gr.Button("Open original in desktop viewer")
                     reuse_generate = gr.Button("Reuse settings in Generate")
-                    reuse_edit = gr.Button("Use as source in Edit")
+                    reuse_edit = gr.Button("Use as source in Edit", variant="primary")
+                gr.Markdown(
+                    "Use as source replaces the current Edit references. Select the target provider and "
+                    "enter an instruction there. The original stays in this library."
+                )
                 gallery_notice = gr.Markdown()
                 gallery_prompt = gr.Textbox(label="Copy prompt", lines=5, buttons=["copy"], interactive=False)
                 with gr.Accordion("Image and request metadata", open=False):
                     gallery_metadata = gr.JSON()
                 with gr.Accordion("Side-by-side comparison", open=False):
+                    compare_parent = gr.Button("Compare selected image with its parent")
                     with gr.Row():
                         compare_left = gr.Dropdown(image_choices(), value=None, label="Left image")
                         compare_right = gr.Dropdown(image_choices(), value=None, label="Right image")
@@ -637,8 +751,9 @@ def build_ui(workbench: Workbench, *, instance_id: str | None = None) -> gr.Bloc
                         left_view = gr.HTML()
                         right_view = gr.HTML()
 
-                def refresh(m, q, exp, day, dims, order):
+                def refresh(m, q, exp, day, dims, order, provider=""):
                     items = workbench.repo.images(
+                        provider=provider or "",
                         model=m or "",
                         quality=q or "",
                         experiment=(exp or "").strip(),
@@ -650,7 +765,8 @@ def build_ui(workbench: Workbench, *, instance_id: str | None = None) -> gr.Bloc
                     thumbs = [
                         (
                             str(workbench.repo.image_path(i["id"], thumb=True)),
-                            f"{i['id'][:8]} · {i['width']}×{i['height']} · {(i.get('spec') or {}).get('quality', i['kind'])}",
+                            f"{i['id'][:8]} · {i['width']}×{i['height']} · "
+                            f"{(i.get('spec') or {}).get('quality') or i.get('provider') or i['kind']}",
                         )
                         for i in items
                     ]
@@ -663,9 +779,18 @@ def build_ui(workbench: Workbench, *, instance_id: str | None = None) -> gr.Bloc
                         gr.update(choices=choices, value=None),
                     )
 
+                gallery_filters = [
+                    filter_model,
+                    filter_quality,
+                    filter_experiment,
+                    filter_day,
+                    filter_dimensions,
+                    sort,
+                    filter_provider,
+                ]
                 refresh_gallery.click(
                     refresh,
-                    [filter_model, filter_quality, filter_experiment, filter_day, filter_dimensions, sort],
+                    gallery_filters,
                     [gallery, gallery_ids, selected_image, compare_left, compare_right],
                     api_visibility="private",
                 )
@@ -673,7 +798,7 @@ def build_ui(workbench: Workbench, *, instance_id: str | None = None) -> gr.Bloc
                 def inspect(identity, z):
                     if not identity:
                         return native_view(workbench, None), None, None, "", "", {}
-                    record = workbench.repo.image(identity)
+                    record = sanitize(workbench.repo.image(identity), for_export=True)
                     portable, notice = None, ""
                     if record.get("request"):
                         try:
@@ -744,7 +869,7 @@ def build_ui(workbench: Workbench, *, instance_id: str | None = None) -> gr.Bloc
 
                 open_viewer.click(desktop_view, selected_image, gallery_notice, api_visibility="private")
 
-                def reuse(identity):
+                def reuse(identity, mode="standard"):
                     if not identity:
                         raise gr.Error("Select a generated image first.")
                     record = workbench.repo.image(identity)
@@ -753,22 +878,131 @@ def build_ui(workbench: Workbench, *, instance_id: str | None = None) -> gr.Bloc
                             "This source/demo image has no generation settings. Use it as an edit source instead."
                         )
                     spec = GenerationSpec.from_dict(record["request"]["spec"])
+                    notice = "Settings loaded. Preview again before generating."
+                    if spec.google:
+                        if spec.google.task != "image":
+                            raise gr.Error(
+                                "This Google task needs an image. Use the source in Edit.",
+                                print_exception=False,
+                            )
+                        spec = replace(spec, google=replace(spec.google, grounding=False, conversation="off"))
+                        notice = "Google settings loaded without Search or conversation history. Preview again before generating."
                     return [
-                        *form_values(spec),
+                        *form_values(spec, registry=workbench.registry, mode=mode),
                         gr.update(selected="generate"),
-                        "Settings loaded. Preview again before generating.",
+                        notice,
+                        None,
+                        False,
+                        None,
+                        False,
                     ]
 
                 reuse_generate.click(
-                    reuse, selected_image, [*generate.inputs, tabs, gallery_notice], api_visibility="private"
+                    reuse,
+                    [selected_image, processing_mode],
+                    [
+                        *generate.inputs,
+                        tabs,
+                        gen_notice,
+                        gen_plan,
+                        gen_confirm,
+                        compare_plan,
+                        compare_confirm,
+                    ],
+                    api_visibility="private",
                 )
 
                 def edit_source(identity):
                     if not identity:
                         raise gr.Error("Select an image first.")
-                    return [str(workbench.repo.image_path(identity))], gr.update(selected="edit")
+                    item = workbench.repo.image(identity)
+                    workbench.repo.image_path(identity)
+                    provider = PROVIDERS.get(item.get("provider"), "Local image")
+                    request = item.get("request") or {}
+                    model = (request.get("spec") or {}).get("model")
+                    if model:
+                        provider += f" · `{model}`"
+                    label = (
+                        f"**Gallery source** · {provider} · {item['width']}×{item['height']} · `{identity[:10]}`\n\n"
+                        "This is the first reference. Additional uploads follow it."
+                    )
+                    if (request.get("response") or {}).get("interaction_id"):
+                        label += (
+                            " To continue the stored Google conversation, choose the same model and "
+                            "select Continue under Google interaction history."
+                        )
+                    return (
+                        identity,
+                        label,
+                        gr.update(visible=True),
+                        None,
+                        gr.update(selected="edit"),
+                        None,
+                        False,
+                        None,
+                        False,
+                    )
 
-                reuse_edit.click(edit_source, selected_image, [edit_files, tabs], api_visibility="private")
+                reuse_edit.click(
+                    edit_source,
+                    selected_image,
+                    [
+                        edit_source_id,
+                        edit_parent,
+                        parent_panel,
+                        edit_files,
+                        tabs,
+                        edit_plan,
+                        edit_confirm,
+                        compare_plan,
+                        compare_confirm,
+                    ],
+                    api_visibility="private",
+                )
+                clear_parent.click(
+                    lambda: (None, "", gr.update(visible=False), None, False, None, False),
+                    outputs=[
+                        edit_source_id,
+                        edit_parent,
+                        parent_panel,
+                        edit_plan,
+                        edit_confirm,
+                        compare_plan,
+                        compare_confirm,
+                    ],
+                    api_visibility="private",
+                )
+
+                def references_changed(paths, source_id):
+                    first = [str(workbench.repo.image_path(source_id))] if source_id else []
+                    return [*first, *(paths or [])], None, False, None, False
+
+                gr.on(
+                    triggers=[edit_source_id.change, edit_files.change],
+                    fn=references_changed,
+                    inputs=[edit_files, edit_source_id],
+                    outputs=[edit_original, edit_plan, edit_confirm, compare_plan, compare_confirm],
+                    trigger_mode="always_last",
+                    api_visibility="private",
+                )
+
+                def parent_comparison(identity, z):
+                    parent = workbench.repo.image(identity).get("parent_image_id") if identity else None
+                    if not parent:
+                        raise gr.Error("Select an edit with a saved parent.", print_exception=False)
+                    return (
+                        parent,
+                        identity,
+                        native_view(workbench, parent, z),
+                        native_view(workbench, identity, z),
+                    )
+
+                compare_parent.click(
+                    parent_comparison,
+                    [selected_image, compare_zoom],
+                    [compare_left, compare_right, left_view, right_view],
+                    api_visibility="private",
+                )
                 compare_images.click(
                     lambda left, right, z: (
                         native_view(workbench, left, z),
@@ -789,11 +1023,18 @@ def build_ui(workbench: Workbench, *, instance_id: str | None = None) -> gr.Bloc
                         "Configuration",
                         "Sample",
                         "Status",
+                        "Provider",
                         "Model",
-                        "Size",
+                        "Requested size",
+                        "Saved dimensions",
                         "Quality",
                         "Moderation",
                         "Processing mode",
+                        "Elapsed seconds",
+                        "Reported tokens",
+                        "Estimated USD",
+                        "Usage-derived USD",
+                        "Outcome detail",
                     ],
                     interactive=False,
                     type="array",
@@ -806,8 +1047,10 @@ def build_ui(workbench: Workbench, *, instance_id: str | None = None) -> gr.Bloc
                     request_detail = gr.JSON()
 
                 def inspect_request(identity):
-                    record = workbench.repo.request(identity) if identity else {}
-                    return record, moderation_view(record.get("error"))
+                    record = sanitize(workbench.repo.request(identity), for_export=True) if identity else {}
+                    return record, moderation_view(record.get("error")) + reported_result(
+                        record.get("response")
+                    )
 
                 rerun_id.change(
                     inspect_request,
@@ -836,17 +1079,28 @@ def build_ui(workbench: Workbench, *, instance_id: str | None = None) -> gr.Bloc
                 def experiment_info(identity):
                     records = workbench.repo.requests(identity) if identity else []
                     experiment = next((e for e in workbench.repo.experiments() if e["id"] == identity), {})
+                    sizes = defaultdict(list)
+                    if identity:
+                        for image in workbench.repo.images(experiment=identity):
+                            sizes[image["request_id"]].append(f"{image['width']}×{image['height']}")
                     rows = [
                         [
                             r["id"],
                             r["config_index"],
                             r["sample_index"],
                             r["status"],
+                            PROVIDERS.get(r["provider"], r["provider"]),
                             r["spec"]["model"],
-                            f"{r['spec']['width']}x{r['spec']['height']}",
-                            r["spec"]["quality"],
-                            r["spec"]["moderation"],
+                            GenerationSpec.from_dict(r["spec"]).size,
+                            ", ".join(sizes[r["id"]]) or "—",
+                            r["spec"]["quality"] or "—",
+                            r["spec"]["moderation"] or "—",
                             r["processing_mode"],
+                            round(r["elapsed_seconds"], 3) if r["elapsed_seconds"] is not None else "—",
+                            reported_counts(r).get("total", "—"),
+                            money(r["estimated_cost"]),
+                            money(r["calculated_cost"]),
+                            (r.get("error") or {}).get("category", "—"),
                         ]
                         for r in records
                     ]
@@ -857,7 +1111,7 @@ def build_ui(workbench: Workbench, *, instance_id: str | None = None) -> gr.Bloc
                         )
                         for r in records
                     ]
-                    return experiment, rows, gr.update(choices=choices, value=None)
+                    return sanitize(experiment, for_export=True), rows, gr.update(choices=choices, value=None)
 
                 experiment_select.change(
                     experiment_info,
@@ -877,9 +1131,12 @@ def build_ui(workbench: Workbench, *, instance_id: str | None = None) -> gr.Bloc
                         raise gr.Error("Select a recorded request.")
                     record = workbench.repo.request(identity)
                     spec = GenerationSpec.from_dict(record["spec"])
-                    return preview_result(
-                        workbench.prepare(f"Rerun {identity[:10]} (independent)", [Run(spec, 1, 1)], mode)
-                    )
+                    try:
+                        return preview_result(
+                            workbench.prepare(f"Rerun {identity[:10]} (independent)", [Run(spec, 1, 1)], mode)
+                        )
+                    except ValueError as exc:
+                        raise gr.Error(str(exc), print_exception=False) from None
 
                 rerun_preview.click(
                     prepare_rerun,
@@ -901,7 +1158,7 @@ def build_ui(workbench: Workbench, *, instance_id: str | None = None) -> gr.Bloc
                     "Group",
                     "Value",
                     "Attempts",
-                    "Images",
+                    "Saved images",
                     "Usage-derived USD",
                     "Estimated/reserved USD",
                 ]
@@ -912,26 +1169,37 @@ def build_ui(workbench: Workbench, *, instance_id: str | None = None) -> gr.Bloc
                     headers=headings,
                     interactive=False,
                     type="array",
-                    label="Model / resolution / quality / moderation / processing mode",
+                    label="Provider / model / resolution / quality / visual thinking / moderation / processing mode",
                 )
                 usage_requests = gr.Dataframe(
                     headers=[
                         "Request ID",
                         "Status",
+                        "Provider",
                         "Model",
                         "Attempts",
-                        "Images",
+                        "Saved images",
                         "Estimated USD",
                         "Calculated USD",
                         "API request ID",
+                        "Temporary images returned",
+                        "Reported Search queries",
+                        "Input tokens",
+                        "Image input",
+                        "Output tokens",
+                        "Image output",
+                        "Reasoning",
+                        "Tools",
+                        "Total tokens",
                     ],
                     interactive=False,
                     type="array",
                 )
                 gr.Markdown(
                     "A request's usage is counted once even when it returns multiple images. Unknown outcomes retain their estimated "
-                    "reservation. The spending guard checks the current local month before each submission; it cannot limit OpenAI account charges. "
-                    "[Official pricing](https://developers.openai.com/api/docs/pricing)."
+                    "reservation. Spending limits apply to this library and local month only. "
+                    "[OpenAI pricing](https://developers.openai.com/api/docs/pricing) · "
+                    "[Google pricing](https://ai.google.dev/gemini-api/docs/pricing)."
                 )
                 refresh_usage.click(
                     lambda: usage_dashboard(workbench),
@@ -952,13 +1220,46 @@ def build_ui(workbench: Workbench, *, instance_id: str | None = None) -> gr.Bloc
                 )
                 budget_amount = gr.Number(
                     settings.monthly_budget_usd,
-                    label="Monthly local spending guard threshold (USD)",
+                    label="Combined monthly limit (USD)",
                     minimum=0.01,
                 )
                 budget_enabled = gr.Checkbox(
                     settings.spending_guard,
-                    label="Prevent new submissions that exceed the estimated monthly local budget",
+                    label="Use the combined limit for both providers",
                 )
+                gr.Markdown(
+                    "Enable each provider limit independently. An enabled limit of zero blocks paid requests. "
+                    "These limits apply to this local library."
+                )
+                with gr.Row():
+                    with gr.Column():
+                        openai_enabled = gr.Checkbox(
+                            settings.openai_monthly_limit_usd is not None, label="Use OpenAI limit"
+                        )
+                        openai_limit = gr.Number(
+                            settings.openai_monthly_limit_usd
+                            if settings.openai_monthly_limit_usd is not None
+                            else settings.monthly_budget_usd,
+                            minimum=0,
+                            label="OpenAI monthly limit (USD)",
+                        )
+                    with gr.Column():
+                        google_enabled = gr.Checkbox(
+                            settings.google_monthly_limit_usd is not None, label="Use Google limit"
+                        )
+                        google_limit = gr.Number(
+                            settings.google_monthly_limit_usd
+                            if settings.google_monthly_limit_usd is not None
+                            else settings.google_credit_allowance_usd,
+                            minimum=0,
+                            label="Google monthly limit (USD)",
+                        )
+                    google_allowance = gr.Number(
+                        settings.google_credit_allowance_usd,
+                        minimum=0,
+                        label="Google monthly credit allowance (USD)",
+                        info="Planning estimate only. This does not set a spending limit or check your Google balance.",
+                    )
                 reference_allowance = gr.Number(
                     settings.reference_token_allowance,
                     label="Planning allowance: image input tokens per reference (assumption)",
@@ -982,20 +1283,36 @@ def build_ui(workbench: Workbench, *, instance_id: str | None = None) -> gr.Bloc
                         "Reopens this tab with your saved library and settings.</div>"
                     )
                 gr.Markdown(
-                    f"Data folder: `{workbench.config.data_dir}`\n\nUse **Connect OpenAI / API-key settings** above "
+                    f"Data folder: `{workbench.config.data_dir}`\n\nUse **Provider connections / API-key settings** above "
                     "to save or change credentials without restarting. Keys are not saved in library records.\n\n"
-                    "Models and prices can be updated independently in `config/capabilities.json` and `config/pricing.json`; restart after editing. "
-                    "Registry verification date: **2026-10-30**. The server binds to **127.0.0.1** with sharing and telemetry disabled."
+                    "See the registries below for dated capability and pricing sources. "
+                    "The server binds to **127.0.0.1** with sharing and telemetry disabled."
                 )
                 with gr.Accordion("Model capability registry", open=False):
                     gr.JSON(workbench.registry.data)
                 with gr.Accordion("Pricing and estimate rules", open=False):
                     gr.JSON(workbench.costs.data)
 
-                def persist_settings(moderation, warning, amount, guard, allowance, seconds, max_retries):
+                def persist_settings(
+                    moderation,
+                    warning,
+                    amount,
+                    guard,
+                    allowance,
+                    seconds,
+                    max_retries,
+                    openai_on,
+                    openai_usd,
+                    google_on,
+                    google_usd,
+                    credit_usd,
+                ):
                     try:
-                        workbench.config.save_settings(
-                            Settings(
+                        if (openai_on and openai_usd is None) or (google_on and google_usd is None):
+                            raise ValueError("Enter a monthly amount for each enabled provider limit.")
+                        workbench.change_settings(
+                            replace(
+                                workbench.config.settings,
                                 default_moderation=moderation,
                                 budget_warning_usd=float(warning),
                                 monthly_budget_usd=float(amount),
@@ -1003,11 +1320,19 @@ def build_ui(workbench: Workbench, *, instance_id: str | None = None) -> gr.Bloc
                                 reference_token_allowance=whole(allowance, "Token allowance"),
                                 timeout_seconds=float(seconds),
                                 max_retries=whole(max_retries, "Retries"),
+                                openai_monthly_limit_usd=openai_usd if openai_on else None,
+                                google_monthly_limit_usd=google_usd if google_on else None,
+                                google_credit_allowance_usd=credit_usd,
                             )
                         )
-                        return "Settings saved. Current moderation selections are preserved. The default applies on next startup or via the button above."
-                    except (ValueError, OSError) as exc:
-                        raise gr.Error(str(exc)) from exc
+                        return (
+                            "Settings saved. Preview again before submitting. The OpenAI moderation default applies "
+                            "on next startup or via the button above.",
+                            *([None, False] * 4),
+                            "",
+                        )
+                    except (TypeError, ValueError, OSError) as exc:
+                        raise gr.Error(str(exc), print_exception=False) from None
 
                 save_settings.click(
                     persist_settings,
@@ -1019,8 +1344,24 @@ def build_ui(workbench: Workbench, *, instance_id: str | None = None) -> gr.Bloc
                         reference_allowance,
                         timeout,
                         retries,
+                        openai_enabled,
+                        openai_limit,
+                        google_enabled,
+                        google_limit,
+                        google_allowance,
                     ],
-                    settings_notice,
+                    [
+                        settings_notice,
+                        gen_plan,
+                        gen_confirm,
+                        edit_plan,
+                        edit_confirm,
+                        compare_plan,
+                        compare_confirm,
+                        rerun_plan,
+                        rerun_confirm,
+                        search.authorization,
+                    ],
                     api_visibility="private",
                 )
                 apply_default.click(
@@ -1034,21 +1375,48 @@ def build_ui(workbench: Workbench, *, instance_id: str | None = None) -> gr.Bloc
 
         # Any change invalidates its cost preview and confirmation. No stale settings can be charged.
         # Form feedback and invalidation share one dependency to avoid slider event replay loops.
-        bind_form_changes(workbench, generate, gen_plan, gen_confirm)
-        bind_form_changes(workbench, edit, edit_plan, edit_confirm)
-        for controls, plan, confirmation in (
-            ([processing_mode], gen_plan, gen_confirm),
-            ([processing_mode, edit_files], edit_plan, edit_confirm),
-            (matrix_inputs, compare_plan, compare_confirm),
-            ([rerun_id, processing_mode], rerun_plan, rerun_confirm),
-        ):
-            for component in controls:
-                component.change(
-                    lambda: (None, False), outputs=[plan, confirmation], queue=False, api_visibility="private"
-                )
+        bind_form_changes(
+            workbench, generate, gen_plan, gen_confirm, processing_mode, compare_plan, compare_confirm, search
+        )
+        bind_form_changes(
+            workbench, edit, edit_plan, edit_confirm, processing_mode, compare_plan, compare_confirm
+        )
+        connection.change(
+            lambda: (None, False) * 4 + ("",),
+            outputs=[
+                gen_plan,
+                gen_confirm,
+                edit_plan,
+                edit_confirm,
+                compare_plan,
+                compare_confirm,
+                rerun_plan,
+                rerun_confirm,
+                search.authorization,
+            ],
+            queue=False,
+            show_progress="hidden",
+            api_visibility="private",
+        )
+        gr.on(
+            triggers=[component.change for component in matrix_inputs if component is not processing_mode],
+            fn=lambda: (None, False),
+            outputs=[compare_plan, compare_confirm],
+            queue=False,
+            show_progress="hidden",
+            api_visibility="private",
+        )
+        rerun_id.change(
+            lambda: (None, False),
+            outputs=[rerun_plan, rerun_confirm],
+            queue=False,
+            show_progress="hidden",
+            api_visibility="private",
+        )
 
-        processing_mode.change(
-            lambda mode: (
+        def mode_changed(mode, selected, *values):
+            split = len(generate.google.dynamic_inputs)
+            return (
                 [
                     gr.update(value=label)
                     for label in (
@@ -1070,8 +1438,22 @@ def build_ui(workbench: Workbench, *, instance_id: str | None = None) -> gr.Bloc
                 + ["Processing mode changed. Preview again to review the current cost."] * 4
                 + [[] for _ in range(4)]
                 + [{} for _ in range(4)]
-            ),
-            processing_mode,
+                + [
+                    *google_mode_updates(workbench.registry, False, mode, *values[:split]),
+                    *google_mode_updates(workbench.registry, True, mode, *values[split:]),
+                ]
+                + [search.visibility(workbench.registry, selected, values[0], mode), ""]
+                + [None, False] * 4
+            )
+
+        processing_mode.change(
+            mode_changed,
+            [
+                processing_mode,
+                generate.provider,
+                *generate.google.dynamic_inputs,
+                *edit.google.dynamic_inputs,
+            ],
             [
                 gen_submit,
                 edit_submit,
@@ -1089,6 +1471,18 @@ def build_ui(workbench: Workbench, *, instance_id: str | None = None) -> gr.Bloc
                 edit_json,
                 compare_json,
                 rerun_json,
+                *generate.google.dynamic_outputs,
+                *edit.google.dynamic_outputs,
+                search.group,
+                search.authorization,
+                gen_plan,
+                gen_confirm,
+                edit_plan,
+                edit_confirm,
+                compare_plan,
+                compare_confirm,
+                rerun_plan,
+                rerun_confirm,
             ],
             queue=False,
             api_visibility="private",
@@ -1131,7 +1525,7 @@ def build_ui(workbench: Workbench, *, instance_id: str | None = None) -> gr.Bloc
                 text += f" · {snap['completed']}/{snap['total']} requests saved · {snap['failed']} failed"
             text += "\n\n" + html.escape(snap["message"])
             identities, preview = tuple(snap["images"]), snap.get("preview")
-            old_ids, old_preview = previous or ((), None)
+            old_ids, old_preview, *old_response = previous or ((), None)
             outputs = gr.skip()
             reveal_updates = [gr.skip()] * 6
             if tuple(old_ids) != identities:
@@ -1154,14 +1548,18 @@ def build_ui(workbench: Workbench, *, instance_id: str | None = None) -> gr.Bloc
                         for value in selections
                     ),
                 ]
+            response_html = reported_result(snap.get("response"))
             return (
                 text,
                 outputs,
                 outputs,
                 preview if preview != old_preview else gr.skip(),
                 moderation_view(snap.get("error")),
-                (identities, preview),
+                (identities, preview, hash(response_html)),
                 *reveal_updates,
+                gr.skip()
+                if old_response == [hash(response_html)]
+                else gr.update(value=response_html, visible=bool(response_html)),
             )
 
         timer = gr.Timer(1)
@@ -1181,6 +1579,7 @@ def build_ui(workbench: Workbench, *, instance_id: str | None = None) -> gr.Bloc
                 edit_output_selection,
                 gen_reveal_notice,
                 edit_reveal_notice,
+                latest_response,
             ],
             queue=False,
             api_visibility="private",
@@ -1192,7 +1591,7 @@ def build_ui(workbench: Workbench, *, instance_id: str | None = None) -> gr.Bloc
         )
         demo.load(
             refresh,
-            [filter_model, filter_quality, filter_experiment, filter_day, filter_dimensions, sort],
+            gallery_filters,
             [gallery, gallery_ids, selected_image, compare_left, compare_right],
             api_visibility="private",
         )
@@ -1227,5 +1626,7 @@ def launch_options(workbench: Workbench) -> dict:
             str(workbench.repo.db_path),
             str(workbench.config.data_dir / "settings.json"),
         ],
-        "max_file_size": "50mb",
+        # Metadata recovery may read a full 8K PNG. Provider-specific upload
+        # and aggregate inline limits are lower and enforced before submission.
+        "max_file_size": 300_000_000,
     }

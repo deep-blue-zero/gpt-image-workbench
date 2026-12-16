@@ -1,0 +1,42 @@
+{
+  "version": "2026-12-13-gemini-developer-api",
+  "currency": "USD",
+  "verified_on": "2026-12-13",
+  "source": "https://ai.google.dev/gemini-api/docs/pricing",
+  "batch_source": "https://ai.google.dev/gemini-api/docs/batch-api",
+  "notes": "USD per million tokens. Thinking is priced as text output. The Batch 50% rule supplies the Pro and 3.1 Flash Image rates where only Standard is tabulated. No free quotas or promotional credits assumed. Search charges are modeled per query if reported. Grounding is opt-in and limited to one temporary Standard result. The displayed Search estimate includes a local query allowance.",
+  "rates_per_million": {
+    "gemini-nano-banana-3": {"text_input": 1.5, "image_input": 1.5, "text_output": 7.5, "image_output": 30},
+    "gemini-nano-banana-2.1": {"text_input": 1.5, "image_input": 1.5, "text_output": 7.5, "image_output": 30},
+    "gemini-3-pro-image": {"text_input": 2, "image_input": 2, "text_output": 12, "image_output": 120},
+    "gemini-3.1-flash-lite-image": {"text_input": 0.25, "image_input": 0.25, "text_output": 1.5, "image_output": 30},
+    "gemini-3.1-flash-image": {"text_input": 0.5, "image_input": 0.5, "text_output": 3, "image_output": 60},
+    "gemini-2.5-flash-image": {"text_input": 0.3, "image_input": 0.3, "text_output": 2.5, "image_output": 30}
+  },
+  "batch_rates_per_million": {
+    "gemini-nano-banana-3": {"text_input": 0.75, "image_input": 0.75, "text_output": 3.75, "image_output": 15},
+    "gemini-nano-banana-2.1": {"text_input": 0.75, "image_input": 0.75, "text_output": 3.75, "image_output": 15},
+    "gemini-3-pro-image": {"text_input": 1, "image_input": 1, "text_output": 6, "image_output": 60},
+    "gemini-3.1-flash-lite-image": {"text_input": 0.125, "image_input": 0.125, "text_output": 0.75, "image_output": 15},
+    "gemini-3.1-flash-image": {"text_input": 0.25, "image_input": 0.25, "text_output": 1.5, "image_output": 30},
+    "gemini-2.5-flash-image": {"text_input": 0.15, "image_input": 0.15, "text_output": 1.25, "image_output": 15}
+  },
+  "image_output_tokens": {
+    "gemini-nano-banana-3": {"1K": 1120, "2K": 1680, "4K": 3780, "8K": 11340},
+    "gemini-nano-banana-2.1": {"1K": 1120, "2K": 1680, "4K": 3780},
+    "gemini-3-pro-image": {"1K": 1120, "2K": 1120, "4K": 2000},
+    "gemini-3.1-flash-lite-image": {"1K": 1120},
+    "gemini-3.1-flash-image": {"512": 747, "1K": 1120, "2K": 1680, "4K": 2520},
+    "gemini-2.5-flash-image": {"1K": 1290}
+  },
+  "fixed_image_input_tokens": {
+    "gemini-3-pro-image": 560
+  },
+  "search_per_thousand": 14,
+  "search_source": "https://ai.google.dev/gemini-api/docs/google-search#counting-billed-search-queries",
+  "planning": {
+    "search_queries": 3,
+    "thinking_tokens": 1024,
+    "commentary_tokens": 256
+  }
+}

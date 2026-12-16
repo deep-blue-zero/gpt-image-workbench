@@ -1,32 +1,39 @@
 # Workbench usage guide
 
-See the [README](../README.md) for installation and the [testing notes](TESTING.md)
-for current validation scope. The application runs locally and requires a separate
-OpenAI API account for paid generation.
+See the [README](../README.md) for installation and [testing notes](TESTING.md)
+for current qualification. Generation and editing require a funded API project
+with access to the selected model. You can use one or both providers.
 
-## API key and offline mode
+## Keys and offline mode
 
-Use **Connect OpenAI / API-key settings** at the top of the interface. Paste your
-key into the password field and click **Save API key**. Remember uses Windows
-Credential Manager, scoped to this library; unchecked means this session only.
-The field clears after saving. No restart or image request is required.
+1. Start normally and expand **Provider connections / API-key settings** above
+   the tabs. Choose the [Google AI Studio](https://aistudio.google.com/apikey)
+   key for the project you want billed or an [OpenAI project key](https://platform.openai.com/api-keys).
+2. Paste into **Google API key** or **OpenAI API key**. On Windows, **Remember**
+   saves the key in Credential Manager for this library and provider. Uncheck it
+   for a session-only override. Click **Save Google key** or **Save OpenAI key**.
+   The password field clears. Saving does not contact a provider.
+3. **Test Google connection** or **Test OpenAI connection** reads the models
+   endpoint. Google reports which supported identifiers were listed. If Nano
+   Banana 3 is missing, explicitly select an available model. A restricted key
+   may lack permission to list models. Listing alone does not establish billing,
+   credit eligibility or successful generation.
 
-**Test connection** makes a read-only models request. Success proves the key was
-accepted for that endpoint; it does not guarantee image-model access or billing.
-Some restricted keys can generate images but cannot list models.
+The credential entered in the UI takes precedence during this session. At startup,
+the process environment takes precedence over `.env`, then a library-specific
+Windows vault entry. Set `GEMINI_API_KEY` for the **Gemini Developer API** and
+`OPENAI_API_KEY` for OpenAI. The app does not use `GOOGLE_API_KEY`, service-account
+discovery or a Vertex AI project. **Disconnect and forget** removes the selected
+vault entry and disconnects it for this session. Remove any environment or
+`.env` value at its source to keep it disconnected after a restart.
 
-Advanced/source users can still use `OPENAI_API_KEY` or `.env`. On startup the
-environment takes priority over `.env`, and either takes priority over a saved
-Credential Manager key. A key explicitly entered in the UI overrides those for
-the current session. **Disconnect and forget saved key** removes the vault entry
-and disconnects this session; an environment/.env key returns after restarting
-until removed at its source. Changing keys clears prepared request previews and
-is blocked during an active request. Keys are never written into library metadata.
+Changing keys clears pending approvals. Wait for an active local submission to
+finish first. Reconnect the same project to check older remote Batch jobs.
+Keep keys out of prompts, shared images, exports and support requests.
 
-With no key, the entire interface remains available for inspection, prompt
-management, cost previews and offline image samples. Requests are blocked before
-submission. `Start Demo.cmd` forces this mode even when a key exists. The local
-sample is a labeled pixel grid, **not AI-generated artwork**.
+You can explore both sets of controls, inspect images and preview costs without
+keys. **Start Demo.cmd** disables API access even when keys exist. The free
+inspection sample is a labeled pixel grid created locally.
 
 Optional `.env` settings are `WORKBENCH_PORT` (default 7865),
 `WORKBENCH_DATA_DIR` (source/portable default `data`; installed default
@@ -36,7 +43,73 @@ Optional `.env` settings are `WORKBENCH_PORT` (default 7865),
 
 ## Models and supported controls
 
-Choose exactly one of:
+Choose the provider on Generate or Edit. Each retains its own controls when
+you switch. Both use the same prompt box. A setting unsupported on the new model
+stays visible for correction or is rejected at preview. Switching providers never
+sends a request.
+
+### Google Gemini
+
+The recommended choice is **Nano Banana 3** when available to your project.
+This table describes the controls implemented in this branch. Service acceptance
+is unqualified. See the [Google image guide](https://ai.google.dev/gemini-api/docs/image-generation)
+and [model cards](https://ai.google.dev/gemini-api/docs/models).
+
+| Model and ID | Image size | Explicit thinking levels | Stored turns | Search view |
+| --- | --- | --- | --- | --- |
+| Nano Banana 3 · `gemini-nano-banana-3` | 1K, 2K, 4K, 8K | minimal, medium, high | Yes | Yes |
+| Nano Banana 2.1 · `gemini-nano-banana-2.1` | 1K, 2K, 4K | minimal, medium, high | No | Yes |
+| Nano Banana Pro · `gemini-3-pro-image` | 1K, 2K, 4K | Model default | Yes | Yes |
+| Nano Banana 2 Lite · `gemini-3.1-flash-lite-image` | 1K | minimal, high | No | No |
+| Nano Banana 2 · `gemini-3.1-flash-image` | 512, 1K, 2K, 4K | minimal, high | Yes | Yes |
+| Original Nano Banana · `gemini-2.5-flash-image` | 1K | Model default | No | No |
+
+Choose **Aspect ratio** and **Image size**. Auto ratio leaves the ratio to Google.
+Tiers describe target size. Inspect actual dimensions in Gallery. **Independent
+samples** schedules separate requests. Allowing text can produce commentary
+between images. A request can return multiple images, partial output, a refusal
+or only text. Inspect it in Experiments. A failed Standard request stops the queue.
+
+Nano Banana 3 can request **transparent** for a native RGBA PNG, **opaque** or
+**auto**. Under Edit, choose **Google edit task** to request 3–6 aligned layers
+including a background, transparent object isolation, a segmentation map, depth
+or surface normals. Describe the elements to separate. Preview shows both your
+instruction and the task instructions the app adds. Use auto background for
+these tasks. Six 8K layers exceed the model output budget. The model produces
+these artifacts. The app does not cut out pixels, compute real-world depth or
+guarantee an exact layer count, alignment or opacity. Each returned image keeps
+the parent and request IDs. Maps need visual verification before downstream use.
+
+### Google Search and stored conversations
+
+- **Google Search · one-time view** is a separate opt-in under Generate for
+  supported models. Use Standard, one sample and conversation history off.
+  Preview the estimate, then explicitly authorize the Search request. A new
+  tab displays one response and its associated suggestions. Leave it open
+  until the response arrives. Previews expire after ten minutes. The app
+  saves your prompt, selected options, usage, counts and outcome. It excludes
+  result images, text, source links, queries and provider error text from the
+  library and exports. If suggestions are missing or unsafe to display, the
+  result can be withheld after a billable request. Search can disclose queries
+  to Google and incur extra charges. Google describes 30-day retention for
+  Search prompts, context and outputs in its [grounding terms](https://ai.google.dev/gemini-api/terms#grounding-with-google-search).
+- **Google interaction history** defaults to **Use just this request**. To use a
+  stored turn, choose **Start a conversation stored at Google** before the first
+  submission. From Gallery send one of that request's results to Edit. Select the
+  same Google model, choose **Continue** and enter the next instruction. The
+  app sends Google's turn identifier and any additional references. The first
+  source is already in the stored turn. A turn can include multiple images.
+  To work on one particular image in isolation, use **Use just this request**.
+- Stored history can cost more because prior context may be billed again.
+  [Google's retention settings](https://ai.google.dev/gemini-api/docs/interactions#data-storage-retention)
+  depend on project and tier. Paid projects can retain turns for up to 55 days.
+  After expiry or when changing providers, continue with the saved image and an
+  explicit instruction. Google turn IDs stay in the local library. Portable settings
+  and exports omit them. Restoring a file cannot opt into Search or stored turns.
+
+### OpenAI models
+
+Choose one of the following identifiers.
 
 - `gpt-image-2.6-sunburst`
 - `gpt-image-2.6-flare`
@@ -96,9 +169,11 @@ needed to preview settings or estimates.
 
 ## Moderation
 
-Generate and Edit have an explicit moderation dropdown. `auto` is the initial
-default; `low` reduces filtering strictness but **does not remove content-policy
-restrictions**. Compare can vary moderation as another experiment axis.
+OpenAI Generate and Edit have an explicit moderation dropdown. `auto` is the
+initial default. `low` reduces filtering strictness while content-policy
+restrictions still apply. Compare can vary this setting in the OpenAI matrix.
+Google uses its own safety controls. The app never sends OpenAI moderation
+parameters to Google or switches providers after a refusal.
 
 Settings lets you save either value as the default for new sessions. Saving the
 default does not change current forms. A separate button applies it to both
@@ -107,7 +182,7 @@ and endpoint, sent as `moderation`, retained in request metadata and exports,
 and never silently changed. Policy refusals are identified separately from
 authentication, credit, network, parameter, or server errors.
 
-Provider refusals retain the provider's message, error type, and optional
+OpenAI refusals retain the available message, error type and optional
 `moderation_details` object, including `moderation_stage` and `categories`.
 Open **Latest request: provider moderation details** below the status bar, or
 select a saved request in **Experiments → Recorded request / configuration**.
@@ -115,13 +190,15 @@ The readable display distinguishes absent details from an explicit `unknown`
 stage; the complete object remains in request JSON. JSON/CSV exports include
 these diagnostics. Credentials are redacted, and provider text is displayed as
 escaped text. Older records cannot recover fields that were never retained.
-These are optional public diagnostics, not internal classifier scores.
+Google responses may instead provide a prompt block reason, finish reason or
+safety rating. The app keeps the returned public fields where available, except
+for temporary Search. It does not infer an internal score.
 
 ## Generate an illustration
 
-1. Choose the model or snapshot and enter your prompt. Japanese, emoji, and long
-   Unicode prompts are supported up to the documented 32,000-character limit.
-2. Choose resolution, quality, moderation, batch size, and output controls.
+1. Choose a provider and model and enter a prompt of up to 32,000 characters.
+   Japanese, emoji and other Unicode text are supported.
+2. Choose the model-specific controls and number of independent samples.
 3. Click **Preview request & estimated cost**. Review the table and expand
    **Complete prepared settings** to inspect the entire prompt and request.
 4. Check the authorization checkbox, then click **Generate**. Each preview may
@@ -133,7 +210,7 @@ Save, duplicate, load, and clear prompts in **Prompt library & history**. Saved
 prompts and successful-generation history persist across restarts. Duplicate
 creates a separate saved prompt, leaving the previous version intact.
 
-In Generate and Edit/Image to Image, **Width** and **Height** have a slider beneath
+For OpenAI in Generate and Edit/Image to Image, **Width** and **Height** have a slider beneath
 an editable number field. Drag or use the arrow keys to adjust in 16-pixel steps,
 or type a dimension directly. The preset follows the current dimensions and
 shows **Custom** when they do not match a preset. The pixel count and validation
@@ -141,14 +218,18 @@ message update as you adjust the controls; normal model limits still apply.
 
 ## Edit/Image to Image with references
 
-Upload one to sixteen still PNG/JPEG/WebP files in Edit, or select a Gallery image
-and click **Use as source in Edit**. References must each be smaller than 50 MB;
-the local decoder also limits inputs to 50 million pixels and rejects animation.
+Upload still PNG/JPEG/WebP files or use a Gallery image. OpenAI allows up to
+16 inputs under 50 MB each. Google uses up to 14 inputs, or 3 on Original Nano
+Banana. Start with one for Lite. Google inline references must be under 75 MB
+each, with the full encoded request within 100 MB including base64 and JSON.
+The local decoder rejects animation, files over 300 MB and images over 72 million
+pixels. Provider limits can be lower.
 Drop additional images onto the **Source and references** box at any time to
 append them, including after it already contains files. Successive drops are
 processed in drop order. Drag the file rows to reorder them, remove individual
-files with their × button, or clear the list to start again. The first is the
-parent image; every reference ID is retained.
+files with their × button, or clear the list to start again. A selected Gallery
+parent always precedes uploaded files. Remove it to change the parent. Every
+reference ID is retained in submission order.
 
 Enter an edit instruction, choose the model and controls, preview, and explicitly
 confirm. The Workbench uploads the original bytes and identifies each reference
@@ -160,13 +241,25 @@ Edited outputs are new files linked to their parent. Compare references and
 outputs in Edit's overviews or Gallery's side-by-side viewer. Generative editing
 is not guaranteed deterministic upscaling.
 
+### Transfer an image between providers
+
+1. Generate with OpenAI. Open **Gallery**, refresh and select the original.
+2. Click **Use as source in Edit**. Check the displayed Gallery source before
+   adding more files. This replaces the previous Edit references.
+3. Select **Google Gemini**, choose a model and keep conversation history off.
+   State the change and the details to preserve. Preview and confirm. The
+   selected original and edit instruction are sent to Google.
+4. Select the new result in Gallery, then use **Use as source in Edit** again.
+   Choose OpenAI for the next edit and confirm its separate estimate.
+5. Inspect parent and child in Gallery. The local parent chain remains intact.
+   Neither provider receives the other's conversation state or API key.
 ## Recover a prompt and settings from an image
 
 Drag one PNG, JPEG, or WebP file directly onto the **Generate prompt box** or
 the **Edit/Image to Image instruction box**. The prompt box highlights during
 the drag. You can also expand **Recover prompt & settings from an image** and
-choose a file there. This is a local metadata inspection; it sends no OpenAI
-request and does not create a generation or permanently import a Gallery image.
+choose a file there. This inspection runs locally without contacting either
+provider, generating a new image or permanently importing a Gallery image.
 
 The review panel shows the recovered prompt, settings, source, missing fields,
 and any unsupported or conflicting values. Choose **Apply recovered prompt &
@@ -197,8 +290,8 @@ reports that recovery is unavailable.
 
 ### Portable images with embedded settings
 
-Every new generated or edited output, including completed official Batch outputs,
-also saves a **portable PNG copy** under `data/portable/`. Generate and Edit result
+Each saved generated or edited output, including imported Batch outputs, normally
+gets a **portable PNG copy** under `data/portable/`. Generate and Edit result
 downloads use these copies. In Gallery, select **Download PNG with prompt & settings**;
 older saved outputs get a portable copy when selected. Source/demo images without
 a saved request cannot gain a generation prompt this way.
@@ -210,9 +303,11 @@ PNG with embedded settings, or the original if a portable copy is unavailable.
 The button is disabled until an output is available. It opens the saved file's
 location, not a temporary browser upload/download cache.
 
-Portable PNGs include the full prompt, exact selected model, requested width/height,
-quality, moderation, output format, background, image count, compression and streaming
-controls. They contain a versioned `gpt_image_workbench` JSON text field plus a common
+The version 2 portable record contains the prompt, provider, exact model and
+provider-specific settings. OpenAI uses dimensions, quality, moderation, output
+and streaming controls. Google uses ratio, tier, thinking, task and other
+Google options. Version 1 files still load as OpenAI. The copy includes a
+`gpt_image_workbench` JSON field and a common
 `parameters` text field. UTF-8 preserves Japanese and other Unicode. The versioned
 record takes priority when importing, including literal `Negative prompt:` or
 `Size:` lines inside the prompt. Drop the portable file into another workbench to
@@ -244,7 +339,28 @@ uploaded to Civitai for this validation.
 
 ## Controlled comparisons
 
-Compare builds the Cartesian product of selected models, resolutions, qualities,
+### Compare the same prompt across providers
+
+1. In Generate or Edit, set up OpenAI, switch to Google and set up Gemini.
+   Both forms retain their settings. For a square study try 1024×1024 and
+   1:1 at 1K. For a portrait try 1440×2560 and 9:16 at 2K. Image tiers are
+   approximate. Check actual dimensions before drawing conclusions.
+2. Enter one prompt. For edits, prepare one ordered reference set and choose
+   **Edit image** without continuing a stored conversation. Set OpenAI to
+   one output if you want one planned image per request.
+3. In Compare choose **Independent repetitions per configuration**, then
+   **Preview Generate pair** or **Preview Edit pair**. Review both providers,
+   references, number of calls, estimates and complete settings. Confirm only
+   if both providers may receive that prompt and those images.
+4. Inspect the results side by side at 100% in Gallery. The Experiments table
+   reports model, actual dimensions, outcome, elapsed time when available and
+   cost. Inspect request details for tokens or refusal information. Quality,
+   complexity and visual thinking are specific to each model and use different
+   scales. A pair controls inputs without making those settings equivalent.
+
+### Custom studies
+
+The OpenAI matrix builds the Cartesian product of models, resolutions, qualities,
 prompts, and moderation values. Enter resolutions one per line and separate
 prompts with a line containing `---`. Set independent repetitions and outputs
 per request. The default matrix output is PNG with automatic background and no
@@ -272,7 +388,7 @@ spreadsheet opening, while JSON retains the original prompt text.
 
 ## Official Batch processing
 
-1. Select **Official Batch — 50% token rates, up to 24 hours** in the processing
+1. Choose **Official Batch — provider-hosted, asynchronous** in the processing
    selector above the tabs. Standard remains the initial mode.
 2. Configure Generate, Edit, or a Compare experiment, then preview it. The preview
    shows the discounted total, the corresponding Standard estimate, number of
@@ -280,52 +396,57 @@ spreadsheet opening, while JSON retains the original prompt text.
    incompatible with Batch; disable them explicitly before previewing.
 3. Confirm the displayed cost and submit. The workbench reserves the entire
    plan's estimate before uploading. It splits mixed plans into one remote job
-   per exact model identifier and endpoint, preserving configuration and sample IDs.
+   per provider, exact model and operation, preserving configuration and sample IDs.
 4. Open **Batch jobs → Refresh saved jobs**, select the job, and use **Check remote
    status**. Once terminal, **Import available results** saves original image
    bytes, thumbnails, reference/parent links, usage, and provider moderation details
    into the normal Gallery, Experiments, and Usage & Costs views. Refresh those
    views after import. Repeat for each job in a mixed experiment.
 
-Submitted jobs run on OpenAI's servers while this app is closed. Saved remote
-IDs survive restarts; status checks and imports are manual. Result order need
-not match submission order: the app maps each result by its unique `custom_id`.
-Repeated imports reuse existing images and request usage, including recovery
-after an interrupted import. Import never starts a new image generation.
+Submitted jobs can run for up to a day or longer while the app is closed.
+The providers target 24 hours. Completion and prices are subject to their
+service terms. Status checks and imports are manual. Import promptly because
+remote files and completed jobs have limited retention. Remote IDs survive
+restarts. The workbench matches each line using OpenAI `custom_id` or Google
+`key`, independent of line order. Reimporting reuses previously saved results
+and does not submit another generation.
 
-Both 2.5 aliases and their dated snapshots are enabled. GPT Image 2 is rejected
-for Batch until its support is explicitly configured from official evidence.
-The workbench retains its 500-request plan limit; it also checks the provider's
-200 MB JSONL file limit. Edit references are uploaded once per remote job with
-`purpose=vision` and passed as ordered `images: [{file_id: ...}]` entries.
-Confirmed requests and their references leave your computer at submission time.
+- **OpenAI** enables GPT Image 2.5 aliases and snapshots. GPT Image 2 and 2.6
+  have no enabled Batch contract here. The input file limit is 200 MB.
+  Ordered references use uploaded file IDs with `purpose=vision`. The app
+  sets 30-day expiry on input files. Downloaded output and error files are
+  retained in the local library.
+- **Google** uses the Developer API Files and Batch services for ordinary
+  generation and editing. Choose auto background, history off and no Search.
+  The JSONL file contains a copy of the ordered images in each edit request.
+  The 100 MB per-request and 2 GB file ceilings include encoding overhead.
+  Result lines stream directly into the importer. It saves original image
+  bytes and per-request metadata without caching raw Google result files.
+- **Both** support up to 500 requests per local plan. Remote jobs can contain
+  successes, refusals, missing results and errors. A refusal does not stop a
+  provider-hosted job. One request can return multiple images. Its usage counts
+  once. Neither service has a live-qualified Batch run in this version.
 
-A remote Batch can contain successes, refusals, and other errors. A refusal does
-not stop the remaining requests. **Cancel selected Batch** asks OpenAI to cancel
-that remote job; cancellation can take up to ten minutes, and completed requests
-can still be billed and imported. The cancellation button above the tabs stops
-only local work, including jobs not yet submitted. It does not cancel remote jobs.
+**Cancel selected Batch** requests cancellation at the provider. Poll again
+to check the outcome. Already completed work can still be billed and imported.
+The cancel button above the tabs only stops remaining local work. An unsubmitted
+job can be cancelled locally.
 
-If submission loses its response, the job remains `submission_unknown`; it is
-never automatically replayed. **Check remote status** searches the latest 1,000
-jobs by saved ownership metadata. The recovery section also accepts a remote
-Batch ID from the OpenAI dashboard. Resume submission is permitted only when
-the job is known not to have been created and you confirm its saved estimate.
-Changed cost settings require a new preview. The spending guard is checked again
-on resume; with the guard enabled, an unsubmitted reservation from an earlier
-month must be cancelled locally and prepared again.
+If the create response is lost, the job stays `submission_unknown`. **Check
+remote status** searches up to 1,000 recent jobs using saved ownership details.
+You can also supply a remote job ID for verification. If no match is confirmed,
+review the provider dashboard before deciding what to do. The app does not
+replay an uncertain submission.
 
-Input JSONL and reference uploads are set to expire after 30 days. OpenAI's result
-files expire 30 days after completion, so import before then. Imported originals,
-diagnostics, and local result files remain in your data directory. No files are
-automatically deleted locally. Failed input validation, explicit unexecuted
-expiry/cancellation results, and local cancellations have zero local execution
-cost. Missing outcomes and refusals without usage retain estimates rather than
-being recorded as free.
+Resume only a job known to be unsubmitted. Check its saved estimate and
+authorize it again. The app rechecks active limits before resuming and before
+remote creation. Changed price settings or an older monthly reservation under
+an active guard require a fresh preview. Missing outcomes and refusals with
+incomplete usage keep their estimates.
 
 ## Gallery and native pixels
 
-Refresh to include new outputs. Filter by model, local creation date, experiment
+Refresh to include new outputs. Filter by provider, model, local creation date, experiment
 ID, actual dimensions, or quality; sort newest, oldest, or largest. The grid
 shows up to 500 matching thumbnails; filters narrow larger collections.
 
@@ -345,39 +466,45 @@ the database; both downloads appear beneath the original pixel viewer.
 
 ## Usage, prices, and local budgets
 
-The separately updateable pricing registry contains Standard and official Batch
-rates, checked on October 31, 2026. Batch text input, image input, and image output
-are $2.50, $4.00, and $15.00 per million tokens respectively: half the corresponding
-Standard rates. A local queue of Standard calls receives no Batch discount.
-Output estimates implement the official
-model-specific calculator. Text input uses UTF-8 byte length as a conservative
-planning allowance, not an exact tokenizer. Reference-image inputs default to a
-user-configurable allowance of 4096 tokens per reference; this is an application
-assumption, not an official input-token formula. `auto` quality uses the highest
-explicit quality as a planning allowance. Partial previews add 100 planned output
-tokens each; actual delivery may include fewer previews.
+**Usage & Costs** groups attempts, saved images and costs by provider, model,
+experiment, date, resolution, OpenAI quality/moderation, Google thinking and
+processing mode. The request table includes model, status and any returned
+input, output, image, reasoning or tool token counts. Temporary Search images
+are counted separately. Timestamps use UTC. Day and month grouping uses the
+configured local timezone at reservation.
 
-When the API reports consistent text/image input and image output token counts,
-the workbench calculates request cost from those counts and the saved rate
-snapshot. Otherwise it retains an estimate. Usage is counted once per request,
-not once per returned image. Known rejected/non-submitted calls are assigned zero
-local cost; ambiguous outcomes and moderation refusals retain their estimate
-when there is insufficient usage evidence. A usage-derived cost is **not a billing
-invoice**. Direct Images requests do not receive the Responses API cache discount.
+The displayed amounts have different meanings.
 
-Usage & Costs groups attempts, outputs and costs by day, month, experiment, model,
-resolution, quality, moderation, and processing mode. Timestamps are stored in UTC; grouping uses
-the configured local timezone when each request is created. The database only
-tracks this application's requests, not your entire OpenAI account.
+- **Estimated / reserved** uses the planned request, including inputs, and the
+  appropriate Standard or Batch rate. Google uses a model-specific tier table,
+  plus planning allowances for text and reasoning. OpenAI uses a grid calculator.
+  Prompt byte length and the editable allowance of 4,096 tokens per reference
+  are planning assumptions. Pro uses a fixed image input allowance. A Google
+  continuation reserves up to its model's documented input ceiling. Search
+  plans for three queries without assuming any free quota.
+- **Usage-derived** applies the saved rate snapshot once to the provider's
+  reported usage. Missing or inconsistent token splits keep the estimate.
+  Unexpected extra images can increase the estimate. For Search the token
+  subtotal may be available while the overall charge remains estimated,
+  because the [reported query list can be incomplete](https://ai.google.dev/gemini-api/docs/google-search#counting-billed-search-queries).
+- **Google monthly credit allowance** starts at **$100**. Change it in Settings
+  to the amount you want to track. The app subtracts this library's recorded
+  and reserved Google spend for the local month. It does not verify Google AI
+  Ultra eligibility, promotional credits, balance, renewal date or Cloud billing.
+  This is a planning display. To block spending, enable a monthly limit.
+- **Actual charges and available credits** come from each provider. Check your
+  Google Cloud billing project or OpenAI usage dashboard, particularly after an
+  uncertain outcome or when using a key in multiple installations.
 
-Settings provides a per-plan warning threshold and optional monthly spending
-guard. Before every local submission, SQLite atomically reserves the estimated
-cost and compares recorded costs plus reservations against the monthly threshold.
-Unpriced requests block the guard. Actual token use can exceed an estimate;
-already submitted work and requests made elsewhere are outside its control.
-This guard is **not an OpenAI account-level spending limit**. Interrupted and
-uncertain calls retain reservations; reconcile them against billing before
-manually modifying records or increasing your local threshold.
+Enable **Use Google limit**, **Use OpenAI limit** or the combined monthly limit
+independently. An enabled provider limit of zero blocks all new paid work for
+that provider. The combined limit must be positive. Save, then preview again.
+The warning threshold is advisory. SQLite serializes reservations. An active
+limit blocks unresolved prices or an over-budget plan. Interrupted requests
+and ambiguous outcomes keep reservations. Actual cost can still exceed a local
+estimate and calls made elsewhere fall outside this guard.
+
+See [API notes](API_NOTES.md) for dated rates and assumptions.
 
 ## Reliability and local storage
 
@@ -407,7 +534,7 @@ Use **Settings → Restart Workbench** to reload the server and reopen the curre
 tab on the same port and library. Save draft prompts and settings first.
 Restart clears session-only API keys and pending cost previews. If a local queue,
 Batch submission, status check, or result import is active, let it finish and
-press Restart again. Jobs already running at OpenAI continue.
+press Restart again. Jobs already running at either provider continue.
 
 ```text
 app/api/          SDK adapter, payload construction, error classification
@@ -420,6 +547,7 @@ app/config.py     environment, persistent nonsecret settings, JSON logging
 app/costs.py      output estimates and usage-derived accounting
 app/experiments.py  experiment matrices and independent sample records
 app/service.py    sequential jobs, confirmation, cancellation and persistence
+app/providers.py  provider factories and shared adapter boundaries
 app/batch.py      durable remote Batch submission, recovery and result import
 config/           optional independently updated registry overrides
 tests/            offline tests and deliberately gated live smoke test
@@ -427,7 +555,7 @@ data/images/      originals, references and labeled demo samples
 data/thumbnails/  separate thumbnails
 data/experiments/ JSON and CSV exports
 data/portable/    PNG copies with embedded prompts/settings; original pixels preserved
-data/batches/     input JSONL and downloaded remote output/error files
+data/batches/     private inputs and downloaded OpenAI Batch results
 data/previews/    temporary streamed image files (retained until manually cleared)
 data/gradio-cache/ local Gradio upload/download cache
 data/workbench.sqlite3  persistent records
@@ -435,30 +563,35 @@ data/workbench.jsonl    structured diagnostic log, excluding prompts and secrets
 ```
 
 The server binds only to `127.0.0.1`; public sharing, monitoring, Hub telemetry,
-Gradio analytics, and remote fonts/themes are disabled. Only original/reference
-images and prompts in confirmed requests are sent to OpenAI. Metadata and logs
-exclude API credentials; `.env`, local data and sensitive local configuration
-are ignored by Git. Logs avoid raw API exception bodies. The local database and
+Gradio analytics, and remote fonts/themes are disabled. Confirmed requests send
+your prompt, relevant references and settings to the selected providers.
+Search is an explicit additional disclosure. Connection tests, status, recovery
+and cancellation contact the relevant provider. Metadata and logs exclude
+credentials. Git ignores `.env`, runtime data and private local overrides. The local database and
 image directory are not encrypted, so use appropriate operating-system access
 controls and backups. This is a single-user local tool, not a hosted service.
 
 ## Tests and maintenance
 
 ```powershell
-.\.venv\Scripts\python.exe -m pytest -q
-.\.venv\Scripts\python.exe -m ruff check app tests
-.\.venv\Scripts\python.exe -m ruff format --check app tests
+.\.venv\Scripts\python.exe -m pytest -q -m "not live"
+.\.venv\Scripts\python.exe -m ruff check app tests scripts
+.\.venv\Scripts\python.exe -m ruff format --check app tests scripts
 .\.venv\Scripts\python.exe -m pip check
 ```
 
-Ordinary tests never require a key or a billable API request. The optional live
-test requires **both** deliberate switches below and makes one paid low-quality
-1024×1024 request, recording it under `.validation/live`. Do not run it unless
-you intend to incur API charges:
+Ordinary tests use temporary storage and mocked transports. Live tests are
+**billable**, outside normal development and explicitly opt-in. Choose a single
+test file after obtaining approval for that exact provider and request.
+
+### Optional OpenAI live check
+
+This runs one low-quality 1024×1024 OpenAI request under `.validation/live`
+with default settings. Clear earlier live overrides before running.
 
 ```powershell
 $env:WORKBENCH_RUN_LIVE = 'I_ACCEPT_API_CHARGES'
-.\.venv\Scripts\python.exe -m pytest -q -m live --run-live
+.\.venv\Scripts\python.exe -m pytest -q -m live --run-live tests/test_live.py
 Remove-Item Env:\WORKBENCH_RUN_LIVE
 ```
 
@@ -484,13 +617,37 @@ For explicitly authorized larger probes, the same single-request test accepts
 moderation; no larger request is enabled automatically. Clear
 overrides before later smoke tests to avoid reusing expensive settings.
 
+### Optional Google live check
+
+Use a test project with `GEMINI_API_KEY` set. This is a separate authorization
+for one paid 1K Google generation. The default model is Nano Banana 3. Set
+`WORKBENCH_GOOGLE_LIVE_MODEL` to a supported model if deliberately testing
+another model. It saves to `.validation/live-google` unless the live directory
+was explicitly overridden. It disables retries. It never submits a Batch job.
+
+```powershell
+$env:WORKBENCH_RUN_LIVE = 'I_ACCEPT_API_CHARGES'
+$env:WORKBENCH_RUN_GOOGLE_LIVE = 'I_ACCEPT_API_CHARGES'
+try {
+    .\.venv\Scripts\python.exe -m pytest -q -m live --run-live tests/test_google_live.py
+} finally {
+    Remove-Item Env:\WORKBENCH_RUN_LIVE, Env:\WORKBENCH_RUN_GOOGLE_LIVE
+}
+```
+
 To update models or prices, follow [config/README.md](../config/README.md). Never
 reuse a different model's output-token formula without official evidence.
 
 ## Troubleshooting and limitations
 
-- **Missing key:** use offline mode, or configure `.env` and restart normally.
-  `Start Demo.cmd` deliberately ignores a present key.
+- **Missing key** — Start normally and expand the provider settings at the top.
+  **Start Demo.cmd** deliberately disables API access. Check that you saved the
+  correct key for this library. If changing `.env`, restart the app.
+- **Google model unavailable** — Test the Google connection, verify project
+  access and explicitly select an available model. A stored continuation
+  also needs a matching project, model and active turn.
+- **Google returned text only** — Inspect commentary and any safety information
+  in Experiments before considering a new, independently billed request.
 - **Authentication/access:** verify the key, API project, model access and any
   organization-verification requirement. The application never substitutes models.
 - **Credits/rate limit:** check API billing/limits. Rate-limit retries are bounded.
@@ -519,10 +676,12 @@ reuse a different model's output-token formula without official evidence.
 
 ## Official API sources
 
-These are the source references used for the shipped capability and price
-registries; this publication does not claim a new provider verification.
+For model and pricing review dates, see the registries and [API notes](API_NOTES.md).
 
-Reviewed October 30, 2026:
+- [Google image generation](https://ai.google.dev/gemini-api/docs/image-generation)
+- [Gemini Developer API pricing](https://ai.google.dev/gemini-api/docs/pricing)
+- [Google Batch guide](https://ai.google.dev/gemini-api/docs/batch-api)
+- [Google key setup](https://ai.google.dev/gemini-api/docs/api-key)
 
 - [Image generation guide](https://developers.openai.com/api/docs/guides/image-generation)
 - [Image prompting guide](https://developers.openai.com/api/docs/guides/image-prompting)

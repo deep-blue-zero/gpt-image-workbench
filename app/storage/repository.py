@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import csv
 import json
 import logging
 import re
@@ -15,7 +14,11 @@ from zoneinfo import ZoneInfo
 from app.costs import Estimate
 from app.models.spec import GenerationSpec
 from app.processing.images import inspect_bytes, thumbnail
-from app.processing.portable import portable_png, portable_record
+from app.processing.portable import matches_portable_record, portable_png, portable_record
+from app.storage.budget import Budget, check_budget
+from app.storage.budget import BudgetError as BudgetError
+from app.storage.exports import write_experiment
+from app.storage.schema import migrate
 from app.storage.security import sanitize
 
 logger = logging.getLogger("workbench")
@@ -33,10 +36,6 @@ def dump(value: Any) -> str:
     return json.dumps(sanitize(value), ensure_ascii=False, separators=(",", ":"))
 
 
-class BudgetError(ValueError):
-    pass
-
-
 class Repository:
     def __init__(self, root: Path, tz: ZoneInfo):
         self.root, self.tz = root.resolve(), tz
@@ -44,52 +43,7 @@ class Repository:
         for folder in ("images", "thumbnails", "experiments", "previews"):
             (self.root / folder).mkdir(parents=True, exist_ok=True)
         with self.connect() as db:
-            db.executescript("""
-                PRAGMA journal_mode=WAL;
-                CREATE TABLE IF NOT EXISTS experiments (
-                    id TEXT PRIMARY KEY, name TEXT NOT NULL, created_at TEXT NOT NULL,
-                    status TEXT NOT NULL, plan_json TEXT NOT NULL);
-                CREATE TABLE IF NOT EXISTS requests (
-                    id TEXT PRIMARY KEY, experiment_id TEXT REFERENCES experiments(id),
-                    config_index INTEGER, sample_index INTEGER, created_at TEXT NOT NULL,
-                    local_day TEXT NOT NULL, local_month TEXT NOT NULL, status TEXT NOT NULL,
-                    spec_json TEXT NOT NULL, estimate_json TEXT NOT NULL, pricing_json TEXT NOT NULL,
-                    estimated_cost REAL, calculated_cost REAL, response_json TEXT, error_json TEXT,
-                    api_request_id TEXT, attempts INTEGER NOT NULL DEFAULT 0,
-                    elapsed_seconds REAL, output_count INTEGER NOT NULL DEFAULT 0);
-                CREATE TABLE IF NOT EXISTS images (
-                    id TEXT PRIMARY KEY, request_id TEXT REFERENCES requests(id),
-                    parent_image_id TEXT REFERENCES images(id), reference_ids_json TEXT NOT NULL,
-                    path TEXT NOT NULL UNIQUE, thumbnail_path TEXT NOT NULL,
-                    width INTEGER NOT NULL, height INTEGER NOT NULL, format TEXT NOT NULL,
-                    sha256 TEXT NOT NULL, byte_count INTEGER NOT NULL,
-                    created_at TEXT NOT NULL, kind TEXT NOT NULL, metadata_json TEXT NOT NULL);
-                CREATE INDEX IF NOT EXISTS images_request ON images(request_id);
-                CREATE INDEX IF NOT EXISTS requests_experiment ON requests(experiment_id);
-                CREATE TABLE IF NOT EXISTS prompts (
-                    id TEXT PRIMARY KEY, name TEXT NOT NULL, text TEXT NOT NULL,
-                    created_at TEXT NOT NULL, kind TEXT NOT NULL);
-                PRAGMA user_version=1;
-            """)
-            columns = {row[1] for row in db.execute("PRAGMA table_info(requests)")}
-            for name, declaration in {
-                "processing_mode": "TEXT NOT NULL DEFAULT 'standard'",
-                "batch_job_id": "TEXT",
-                "batch_result_sha256": "TEXT",
-            }.items():
-                if name not in columns:
-                    db.execute(f"ALTER TABLE requests ADD COLUMN {name} {declaration}")
-            db.executescript("""
-                CREATE TABLE IF NOT EXISTS batch_jobs (
-                    id TEXT PRIMARY KEY, experiment_id TEXT NOT NULL REFERENCES experiments(id),
-                    model TEXT NOT NULL, endpoint TEXT NOT NULL, status TEXT NOT NULL,
-                    remote_id TEXT UNIQUE, input_file_id TEXT,
-                    reference_files_json TEXT NOT NULL DEFAULT '{}', provider_json TEXT,
-                    last_error_json TEXT, import_state TEXT NOT NULL DEFAULT 'pending',
-                    created_at TEXT NOT NULL, updated_at TEXT NOT NULL);
-                CREATE INDEX IF NOT EXISTS requests_batch ON requests(batch_job_id);
-                PRAGMA user_version=2;
-            """)
+            migrate(db)
 
     @contextmanager
     def connect(self) -> Iterator[sqlite3.Connection]:
@@ -115,6 +69,17 @@ class Repository:
         with self.connect() as db:
             db.execute("UPDATE experiments SET status=? WHERE id=?", (status, identity))
 
+    def check_plan_budget(self, plan, settings: Budget) -> None:
+        """Preview the entire Standard plan, then recheck atomically on every reservation."""
+        with self.connect() as db:
+            db.execute("BEGIN IMMEDIATE")
+            check_budget(
+                db,
+                datetime.now(self.tz).strftime("%Y-%m"),
+                settings,
+                ((run.spec.provider, est.usd) for run, est in zip(plan.runs, plan.estimates, strict=True)),
+            )
+
     def reserve(
         self,
         spec: GenerationSpec,
@@ -123,36 +88,17 @@ class Repository:
         experiment_id: str,
         config_index: int,
         sample_index: int,
-        budget: float | None,
+        budget: Budget,
     ) -> str:
         identity = uid()
-        local = datetime.now(self.tz)
         with self.connect() as db:
             db.execute("BEGIN IMMEDIATE")
-            if budget is not None:
-                total = db.execute(
-                    "SELECT COALESCE(SUM(COALESCE(calculated_cost,estimated_cost)),0) "
-                    "FROM requests WHERE local_month=?",
-                    (local.strftime("%Y-%m"),),
-                ).fetchone()[0]
-                unknown = db.execute(
-                    "SELECT COUNT(*) FROM requests WHERE local_month=? "
-                    "AND estimated_cost IS NULL AND calculated_cost IS NULL",
-                    (local.strftime("%Y-%m"),),
-                ).fetchone()[0]
-                if unknown or estimate.usd is None:
-                    raise BudgetError(
-                        "Spending guard: unresolved cost exists. Review Usage & Costs before submitting."
-                    )
-                if total + estimate.usd > budget + 1e-9:
-                    raise BudgetError(
-                        f"Spending guard: ${total:.4f} recorded/reserved + ${estimate.usd:.4f} "
-                        f"would exceed this month's ${budget:.2f} local budget."
-                    )
+            local = datetime.now(self.tz)
+            check_budget(db, local.strftime("%Y-%m"), budget, [(spec.provider, estimate.usd)])
             db.execute(
                 """INSERT INTO requests
                 (id,experiment_id,config_index,sample_index,created_at,local_day,local_month,status,
-                 spec_json,estimate_json,pricing_json,estimated_cost) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)""",
+                 spec_json,estimate_json,pricing_json,estimated_cost,provider) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)""",
                 (
                     identity,
                     experiment_id,
@@ -166,6 +112,7 @@ class Repository:
                     dump(estimate.to_dict()),
                     dump(pricing),
                     estimate.usd,
+                    spec.provider,
                 ),
             )
         return identity
@@ -173,6 +120,7 @@ class Repository:
     def update_request(self, identity: str, **values: Any) -> None:
         allowed = {
             "status",
+            "estimated_cost",
             "calculated_cost",
             "response_json",
             "error_json",
@@ -256,8 +204,10 @@ class Repository:
             if existing:
                 if existing["sha256"] != info.sha256 or existing["request_id"] != request_id:
                     raise ValueError("Conflicting content for an already imported batch image.")
-                if (self.root / existing["path"]).read_bytes() != raw:
+                if self.image_path(identity).read_bytes() != raw:
                     raise ValueError("Saved batch image has changed; import stopped.")
+                with self.connect() as db:
+                    self._sync_output_count(db, request_id)
                 self._prepare_portable(identity, request_id)
                 return identity
         path = Path("images") / f"{identity}.{info.format}"
@@ -274,8 +224,6 @@ class Repository:
             else:
                 with (self.root / path).open("xb") as target:
                     target.write(raw)
-        with (self.root / thumb).open("wb" if supplied_identity else "xb") as target:
-            target.write(thumbnail(raw))
         with self.connect() as db:
             db.execute(
                 "INSERT INTO images VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
@@ -296,14 +244,32 @@ class Repository:
                     dump(metadata or {}),
                 ),
             )
+            self._sync_output_count(db, request_id)
+        # Neither derived file should prevent access to the paid original or its lineage.
+        try:
+            preview = thumbnail(raw)
+            with (self.root / thumb).open("wb" if supplied_identity else "xb") as target:
+                target.write(preview)
+        except (OSError, ValueError):
+            logger.warning("thumbnail_failed", extra={"request_id": request_id})
         self._prepare_portable(identity, request_id)
         return identity
+
+    @staticmethod
+    def _sync_output_count(db: sqlite3.Connection, request_id: str | None) -> None:
+        if request_id:
+            db.execute(
+                """UPDATE requests SET output_count=(
+                    SELECT COUNT(*) FROM images WHERE request_id=?
+                ) WHERE id=?""",
+                (request_id, request_id),
+            )
 
     def _prepare_portable(self, identity: str, request_id: str | None) -> None:
         if request_id:
             try:
                 self.portable_image_path(identity)
-            except (ValueError, OSError):
+            except (ValueError, OSError, KeyError, TypeError):
                 # A secondary export failure must not discard or misclassify a paid result.
                 # Gallery can retry the export; the original and its request are already saved.
                 logger.warning(
@@ -324,9 +290,11 @@ class Repository:
 
             try:
                 with Image.open(path) as existing:
-                    if json.loads(existing.info.get("gpt_image_workbench", "null")) == payload:
+                    if matches_portable_record(
+                        json.loads(existing.info.get("gpt_image_workbench", "null")), payload
+                    ):
                         return path
-            except (ValueError, OSError):
+            except (ValueError, OSError, RecursionError):
                 pass
         raw = self.image_path(identity).read_bytes()
         output = portable_png(raw, record)
@@ -343,7 +311,9 @@ class Repository:
         digest = inspect_bytes(raw).sha256
         with self.connect() as db:
             found = db.execute(
-                "SELECT id FROM images WHERE sha256=? ORDER BY created_at LIMIT 1", (digest,)
+                """SELECT id FROM images WHERE sha256=?
+                   ORDER BY (request_id IS NOT NULL) DESC, created_at DESC LIMIT 1""",
+                (digest,),
             ).fetchone()
         if found:
             return found[0]
@@ -351,7 +321,11 @@ class Repository:
 
     def image(self, identity: str) -> dict[str, Any]:
         with self.connect() as db:
-            row = db.execute("SELECT * FROM images WHERE id=?", (identity,)).fetchone()
+            row = db.execute(
+                """SELECT i.*, r.provider, 'image/' || i.format AS mime_type
+                   FROM images i LEFT JOIN requests r ON r.id=i.request_id WHERE i.id=?""",
+                (identity,),
+            ).fetchone()
         if not row:
             raise ValueError("Image not found. Refresh the gallery.")
         result = self._unpack(dict(row))
@@ -370,13 +344,20 @@ class Repository:
     def image_path(self, identity: str, *, thumb: bool = False) -> Path:
         record = self.image(identity)
         path = (self.root / record["thumbnail_path" if thumb else "path"]).resolve()
-        if not path.is_relative_to(self.root) or not path.is_file():
+        expected = self.root / ("thumbnails" if thumb else "images")
+        if not path.is_relative_to(expected):
+            raise ValueError("Stored image is outside the image directory.")
+        if thumb and (not path.is_file() or not path.stat().st_size):
+            # A crash or disk error generating the preview must not break the gallery.
+            return self.image_path(identity)
+        if not path.is_file():
             raise ValueError("Stored image is missing or outside the data directory.")
         return path
 
     def images(
         self,
         *,
+        provider: str = "",
         model: str = "",
         quality: str = "",
         experiment: str = "",
@@ -384,9 +365,11 @@ class Repository:
         dimensions: str = "",
         sort: str = "Newest",
     ) -> list[dict[str, Any]]:
-        sql = "SELECT i.*, r.spec_json, r.experiment_id FROM images i LEFT JOIN requests r ON r.id=i.request_id WHERE 1=1"
+        sql = """SELECT i.*, r.spec_json, r.experiment_id, r.provider, 'image/' || i.format AS mime_type
+                 FROM images i LEFT JOIN requests r ON r.id=i.request_id WHERE 1=1"""
         params: list[Any] = []
         for clause, value in (
+            ("r.provider=?", provider),
             ("json_extract(r.spec_json,'$.model')=?", model),
             ("json_extract(r.spec_json,'$.quality')=?", quality),
             ("r.experiment_id=?", experiment),
@@ -423,111 +406,28 @@ class Repository:
             ]
 
     def export(self, experiment_id: str) -> tuple[Path, Path]:
-        experiment = next((x for x in self.experiments() if x["id"] == experiment_id), None)
-        if not experiment:
-            raise ValueError("Choose an experiment.")
-        requests = self.requests(experiment_id)
-        images = [self.image(x["id"]) for x in self.images(experiment=experiment_id)]
-        folder = self.root / "experiments" / experiment_id
-        folder.mkdir(exist_ok=True)
-        json_path, csv_path = folder / "experiment.json", folder / "experiment.csv"
-        json_path.write_text(
-            json.dumps(
-                sanitize(
-                    {
-                        "experiment": experiment,
-                        "requests": requests,
-                        "images": images,
-                        "batch_jobs": self.batch_jobs(experiment_id),
-                    }
+        # A single SQLite snapshot avoids mixing stages of a running experiment.
+        with self.connect() as db:
+            db.execute("BEGIN")
+            experiment = db.execute("SELECT * FROM experiments WHERE id=?", (experiment_id,)).fetchone()
+            if not experiment or not re.fullmatch(r"[A-Za-z0-9_-]+", experiment_id):
+                raise ValueError("Choose an experiment.")
+            data = {"experiment": self._unpack(dict(experiment))}
+            for key, query in (
+                (
+                    "requests",
+                    "SELECT * FROM requests WHERE experiment_id=? ORDER BY config_index, sample_index",
                 ),
-                ensure_ascii=False,
-                indent=2,
-            ),
-            "utf-8",
-        )
-        columns = [
-            "request_id",
-            "image_id",
-            "status",
-            "model",
-            "prompt",
-            "moderation",
-            "quality",
-            "requested_size",
-            "actual_size",
-            "format",
-            "created_at",
-            "api_request_id",
-            "parent_image_id",
-            "estimated_usd",
-            "calculated_usd",
-            "usage",
-            "path",
-            "error_code",
-            "provider_error_type",
-            "provider_error_message",
-            "moderation_stage",
-            "moderation_categories",
-            "moderation_details",
-            "processing_mode",
-            "batch_job_id",
-            "complexity",
-        ]
-        with csv_path.open("w", encoding="utf-8-sig", newline="") as target:
-            writer = csv.DictWriter(target, fieldnames=columns)
-            writer.writeheader()
-            for request in requests:
-                outputs = [i for i in images if i["request_id"] == request["id"]] or [{}]
-                spec = GenerationSpec.from_dict(request["spec"])
-                error = request.get("error") or {}
-                details = error.get("moderation_details")
-                details = details if isinstance(details, dict) else {}
-                for item in outputs:
-                    row = dict(
-                        zip(
-                            columns,
-                            [
-                                request["id"],
-                                item.get("id"),
-                                request["status"],
-                                spec.model,
-                                spec.prompt,
-                                spec.moderation,
-                                spec.quality,
-                                spec.size,
-                                f"{item['width']}x{item['height']}" if item else "",
-                                item.get("format"),
-                                request["created_at"],
-                                request["api_request_id"],
-                                item.get("parent_image_id"),
-                                request["estimated_cost"],
-                                request["calculated_cost"],
-                                dump((request.get("response") or {}).get("usage")),
-                                item.get("path"),
-                                error.get("code"),
-                                error.get("provider_type"),
-                                error.get("provider_message"),
-                                details.get("moderation_stage"),
-                                dump(details.get("categories")),
-                                dump(error.get("moderation_details")),
-                                request["processing_mode"],
-                                request["batch_job_id"],
-                                spec.complexity,
-                            ],
-                            strict=True,
-                        )
-                    )
-                    # Prevent spreadsheet formula execution from user prompts or names.
-                    writer.writerow(
-                        {
-                            k: "'" + v
-                            if isinstance(v, str) and v.lstrip().startswith(("=", "+", "-", "@"))
-                            else v
-                            for k, v in row.items()
-                        }
-                    )
-        return json_path, csv_path
+                ("batch_jobs", "SELECT * FROM batch_jobs WHERE experiment_id=? ORDER BY created_at, id"),
+                (
+                    "images",
+                    """SELECT i.*, r.provider, 'image/' || i.format AS mime_type
+                       FROM images i JOIN requests r ON r.id=i.request_id
+                       WHERE r.experiment_id=? ORDER BY i.created_at, i.rowid""",
+                ),
+            ):
+                data[key] = [self._unpack(dict(row)) for row in db.execute(query, (experiment_id,))]
+        return write_experiment(self.root / "experiments" / experiment_id, data)
 
     def batch_jobs(self, experiment_id: str | None = None) -> list[dict[str, Any]]:
         with self.connect() as db:

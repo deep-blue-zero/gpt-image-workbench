@@ -143,3 +143,71 @@ def test_windows_credential_manager_round_trip_in_isolated_namespace(tmp_path):
         assert store.get() is None
     finally:
         store.delete()
+
+
+@pytest.mark.parametrize(("provider", "prefix"), [("google", "sk-"), ("openai", "AIza"), ("openai", "AQ.")])
+def test_incorrect_provider_key_blocked_from_session_environment_and_saved_store(
+    config, monkeypatch, provider, prefix
+):
+    invalid = prefix + uuid4().hex
+    store = MemoryStore()
+    manager = Credentials(config.data_dir, provider=provider, store=store)
+    with pytest.raises(CredentialError, match="looks like"):
+        manager.set(invalid, True)
+    assert store.get() is None
+    store.set(invalid)
+    assert manager.key is None and "looks like" in manager.notice
+    monkeypatch.setenv(manager.variable, invalid)
+    wb = Workbench(config)
+    try:
+        with pytest.raises(ValueError, match="looks like"):
+            wb.require_key(provider)
+        assert invalid not in sanitize(f"Invalid {invalid}")
+    finally:
+        wb.close()
+
+
+def test_duplicate_unknown_format_credentials_cannot_reach_either_provider(config, monkeypatch):
+    key = uuid4().hex
+    monkeypatch.setenv("OPENAI_API_KEY", key)
+    monkeypatch.setenv("GEMINI_API_KEY", key)
+    wb = Workbench(config)
+    try:
+        for provider, spec in [
+            ("google", GenerationSpec.for_google("tree")),
+            ("openai", GenerationSpec(prompt="tree")),
+        ]:
+            with pytest.raises(ValueError, match="separate"):
+                wb.change_credentials(key, provider=provider)
+            with pytest.raises(ValueError, match="same key"):
+                wb.check_connection(provider)
+            plan = wb.prepare("Duplicate", [Run(spec, 1, 1)])
+            with pytest.raises(ValueError, match="same key"):
+                wb.submit(plan.id, True)
+        assert not wb.repo.requests()
+        wb.change_credentials(uuid4().hex, provider="google")
+        assert wb.require_key("openai") == key and wb.require_key("google") != key
+    finally:
+        wb.close()
+
+
+def test_google_model_listing_does_not_change_requested_model(config, monkeypatch):
+    key = uuid4().hex
+    monkeypatch.setenv("GEMINI_API_KEY", key)
+    calls = []
+
+    def models(supplied):
+        calls.append(supplied)
+        return {"gemini-2.5-flash-image", "unrelated-model"}
+
+    monkeypatch.setattr("app.api.google.available_models", models)
+    wb = Workbench(config)
+    try:
+        plan = wb.prepare("Unlisted model", [Run(GenerationSpec.for_google("flower"), 1, 1)])
+        message = wb.check_connection("google")
+        assert calls == [key] and "listed for this key: gemini-2.5-flash-image." in message
+        assert "Not listed: gemini-nano-banana-3" in message and "unrelated-model" not in message
+        assert wb.plans[plan.id].runs[0].spec.model == "gemini-nano-banana-3"
+        assert not wb.repo.requests()
+    finally:
+        wb.close()

@@ -1,12 +1,14 @@
 {
-  "verified_on": "2026-11-05",
+  "verified_on": "2026-12-13",
   "sources": [
     "https://developers.openai.com/api/docs/guides/image-generation",
+    "https://developers.openai.com/api/docs/guides/batch",
     "https://developers.openai.com/api/reference/resources/images/methods/generate",
     "https://developers.openai.com/api/reference/resources/images/methods/edit"
   ],
   "families": {
     "gpt-image-2.5": {
+      "provider": "openai",
       "qualities": ["auto", "low", "medium", "high", "xhigh", "max"],
       "complexities": [],
       "formats": ["png", "jpeg", "webp"],

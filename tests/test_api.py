@@ -186,6 +186,9 @@ def test_unreadable_edit_reference_never_submitted(registry, tmp_path):
         (400, "moderation_blocked", "moderation"),
         (400, "content_policy_violation", "moderation"),
         (503, "server_error", "server"),
+        (503, "insufficient_quota", "server"),
+        (408, "model_not_found", "timeout"),
+        (504, "content_policy_violation", "timeout"),
     ],
 )
 def test_error_categories(registry, status, code, category):
@@ -202,6 +205,8 @@ def test_error_categories(registry, status, code, category):
         )
     assert caught.value.category == category and "sensitive" not in str(caught.value)
     assert caught.value.request_id == "req_error"
+    if status >= 500 or status == 408:
+        assert caught.value.uncertain and not caught.value.retryable
     client.close()
 
 
@@ -247,3 +252,20 @@ def test_ambiguous_failures_never_replayed(registry, kind):
         )
     assert caught.value.uncertain and len(calls) == 1
     client.close()
+
+
+@pytest.mark.parametrize("operation", ["generate", "edit"])
+def test_cancel_while_recording_attempt_stops_openai_dispatch(registry, tmp_path, png_bytes, operation):
+    calls = []
+    cancel = threading.Event()
+    refs = []
+    if operation == "edit":
+        path = tmp_path / "source.png"
+        path.write_bytes(png_bytes)
+        refs.append(path)
+    spec = GenerationSpec(prompt="Sky", operation=operation, reference_ids=("source",) if refs else ())
+    with sdk(calls.append) as client, pytest.raises(WorkbenchError) as caught:
+        ImageAPI("unused", registry, Settings(), client).run(
+            spec, refs, cancel, lambda _: cancel.set(), lambda _: None
+        )
+    assert caught.value.category == "cancelled" and not calls

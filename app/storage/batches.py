@@ -5,7 +5,9 @@ from __future__ import annotations
 from collections import defaultdict
 from datetime import datetime
 
-from app.storage.repository import BudgetError, Repository, dump, now, uid
+from app.providers import batch_endpoint
+from app.storage.budget import check_budget
+from app.storage.repository import Repository, dump, now, uid
 from app.storage.security import sanitize
 
 REMOTE_TERMINAL = {"completed", "failed", "expired", "cancelled"}
@@ -19,35 +21,36 @@ class BatchStore:
         exp = uid()
         groups = defaultdict(list)
         for run, estimate in zip(plan.runs, plan.estimates, strict=True):
-            groups[(run.spec.model, run.spec.operation)].append((run, estimate))
-        local = datetime.now(self.repo.tz)
-        stamp = now()
+            groups[(run.spec.provider, run.spec.model, run.spec.operation)].append((run, estimate))
         with self.repo.connect() as db:
             db.execute("BEGIN IMMEDIATE")
-            if budget is not None:
-                total, unknown = db.execute(
-                    "SELECT COALESCE(SUM(COALESCE(calculated_cost,estimated_cost)),0), "
-                    "SUM(calculated_cost IS NULL AND estimated_cost IS NULL) FROM requests WHERE local_month=?",
-                    (local.strftime("%Y-%m"),),
-                ).fetchone()
-                if unknown or plan.total is None or total + plan.total > budget + 1e-9:
-                    raise BudgetError(
-                        "Spending guard: the complete Batch reservation exceeds the available local budget or has unknown costs."
-                    )
+            local = datetime.now(self.repo.tz)
+            stamp = now()
+            check_budget(
+                db,
+                local.strftime("%Y-%m"),
+                budget,
+                ((run.spec.provider, est.usd) for run, est in zip(plan.runs, plan.estimates, strict=True)),
+            )
             db.execute(
                 "INSERT INTO experiments VALUES (?,?,?,?,?)",
                 (exp, sanitize(plan.name), stamp, "batch_pending", dump([r.to_dict() for r in plan.runs])),
             )
-            for (model, operation), values in groups.items():
+            for (provider, model, operation), values in groups.items():
                 job_id = uid()
-                endpoint = "/v1/images/edits" if operation == "edit" else "/v1/images/generations"
+                endpoint = batch_endpoint(provider, model, operation)
                 db.execute(
-                    "INSERT INTO batch_jobs (id,experiment_id,model,endpoint,status,created_at,updated_at) VALUES (?,?,?,?,?,?,?)",
-                    (job_id, exp, model, endpoint, "prepared", stamp, stamp),
+                    """INSERT INTO batch_jobs
+                    (id,experiment_id,model,endpoint,status,created_at,updated_at,provider_id)
+                    VALUES (?,?,?,?,?,?,?,?)""",
+                    (job_id, exp, model, endpoint, "prepared", stamp, stamp, provider),
                 )
                 for run, estimate in values:
                     db.execute(
-                        "INSERT INTO requests (id,experiment_id,config_index,sample_index,created_at,local_day,local_month,status,spec_json,estimate_json,pricing_json,estimated_cost,processing_mode,batch_job_id) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                        """INSERT INTO requests
+                        (id,experiment_id,config_index,sample_index,created_at,local_day,local_month,status,
+                         spec_json,estimate_json,pricing_json,estimated_cost,processing_mode,batch_job_id,provider)
+                        VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
                         (
                             uid(),
                             exp,
@@ -63,6 +66,7 @@ class BatchStore:
                             estimate.usd,
                             "batch",
                             job_id,
+                            provider,
                         ),
                     )
         return exp
@@ -76,27 +80,22 @@ class BatchStore:
 
     def check_budget(self, identity, budget):
         """Recheck a saved reservation if the guard changed before submission."""
-        month = datetime.now(self.repo.tz).strftime("%Y-%m")
         with self.repo.connect() as db:
             db.execute("BEGIN IMMEDIATE")
-            if db.execute(
-                "SELECT 1 FROM requests WHERE batch_job_id=? AND local_month<>? LIMIT 1",
-                (identity, month),
-            ).fetchone():
-                raise BudgetError(
-                    "Spending guard: this unsubmitted reservation is from another month. "
-                    "Cancel it locally and preview again to reserve against this month's budget."
-                )
-            total, unknown = db.execute(
-                "SELECT COALESCE(SUM(COALESCE(calculated_cost,estimated_cost)),0), "
-                "SUM(calculated_cost IS NULL AND estimated_cost IS NULL) FROM requests WHERE local_month=?",
-                (month,),
-            ).fetchone()
-            if unknown or total > budget + 1e-9:
-                raise BudgetError(
-                    "Spending guard: recorded costs and reservations exceed the current monthly budget "
-                    "or include unknown costs. Review Usage & Costs before resuming."
-                )
+            month = datetime.now(self.repo.tz).strftime("%Y-%m")
+            rows = db.execute(
+                "SELECT provider, local_month FROM requests WHERE batch_job_id=?", (identity,)
+            ).fetchall()
+            if not rows:
+                raise ValueError("This Batch job has no saved requests.")
+            # The initial complete reservation is already counted in the ledger.
+            check_budget(
+                db,
+                month,
+                budget,
+                [(row["provider"], 0.0) for row in rows],
+                prior_month=any(row["local_month"] != month for row in rows),
+            )
 
     def requests(self, identity):
         with self.repo.connect() as db:
@@ -121,26 +120,29 @@ class BatchStore:
         with self.repo.connect() as db:
             db.execute(
                 f"UPDATE batch_jobs SET {','.join(k + '=?' for k in values)} WHERE id=?",
-                (*(dump(v) if k.endswith("_json") else v for k, v in values.items()), identity),
+                (*(dump(v) if k.endswith("_json") else sanitize(v) for k, v in values.items()), identity),
             )
 
     def request_states(self, identity, status, *, attempts=None, cost=None):
-        for row in self.requests(identity):
-            if row["batch_result_sha256"]:
-                continue
-            values = {"status": status}
-            if attempts is not None:
-                values["attempts"] = attempts
-            if cost is not None:
-                values["calculated_cost"] = cost
-            self.repo.update_request(row["id"], **values)
+        with self.repo.connect() as db:
+            db.execute(
+                """UPDATE requests SET status=?, attempts=COALESCE(?, attempts),
+                   calculated_cost=COALESCE(?, calculated_cost)
+                   WHERE batch_job_id=? AND batch_result_sha256 IS NULL""",
+                (status, attempts, cost, identity),
+            )
 
     def reconcile_experiment(self, identity):
         job = self.job(identity)
         jobs = self.repo.batch_jobs(job["experiment_id"])
         if all(j["import_state"] == "complete" for j in jobs):
             rows = self.repo.requests(job["experiment_id"])
-            state = "completed" if all(r["status"] == "succeeded" for r in rows) else "completed_with_errors"
+            if all(r["status"] == "cancelled" for r in rows):
+                state = "cancelled"
+            else:
+                state = (
+                    "completed" if all(r["status"] == "succeeded" for r in rows) else "completed_with_errors"
+                )
         elif any(j["status"] in {"submission_unknown", "upload_failed", "create_failed"} for j in jobs):
             state = "batch_attention"
         elif all(j["status"] in REMOTE_TERMINAL for j in jobs):

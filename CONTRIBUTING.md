@@ -10,21 +10,23 @@ private prompts and experiment exports.
 | Directory | Responsibility |
 | --- | --- |
 | `app/api/` | SDK request construction, transport, and error classification |
+| `app/providers.py`, `app/api/contracts.py` | Provider dispatch, response artifacts, and client contracts |
+| `app/references.py`, `app/results.py` | Verified input order, parent links, output files and request usage |
 | `app/models/` | Request settings and capability validation |
 | `app/defaults/` | Shipped model and pricing registries |
 | `app/processing/` | Original image validation, thumbnails, and portable metadata |
 | `app/storage/` | SQLite persistence, exports, and secret redaction |
 | `app/ui/` | Gradio controls, gallery, cost views, and desktop actions |
 | `app/service.py`, `app/batch.py` | Standard and official Batch orchestration |
-| `tests/` | Offline tests and an explicitly gated paid smoke test |
+| `tests/` | Offline tests and separately gated provider smoke tests |
 | `packaging/windows/`, `scripts/` | Windows launcher packaging, installer, and distribution checks |
 
 ## Verification
 
 ```powershell
 .\.venv\Scripts\python.exe -m pytest -q -m "not live"
-.\.venv\Scripts\python.exe -m ruff check app tests
-.\.venv\Scripts\python.exe -m ruff format --check app tests
+.\.venv\Scripts\python.exe -m ruff check app tests scripts
+.\.venv\Scripts\python.exe -m ruff format --check app tests scripts
 .\.venv\Scripts\python.exe -m pip check
 ```
 
@@ -34,9 +36,14 @@ round trips when controls change. Keep each form's feedback and approval
 invalidation on one backend dependency; separate slider callbacks previously
 caused a Gradio event replay loop.
 
-Tests use temporary storage and mocked API transports. The `live` test is excluded
-from CI and requires both `--run-live` and a deliberate charge acknowledgement.
-Do not enable it as part of normal development or a pull request.
+Tests use temporary storage and mocked transports. CI excludes both live tests.
+Each requires a separate deliberate authorization for a paid call. Do not enable
+these tests for ordinary development or PR checks. See [testing](docs/TESTING.md).
+
+Read the [provider decision](docs/ADR-001-providers.md) before extending provider
+support. Verify capabilities and prices against dated official sources, add
+SDK transport tests for every endpoint and keep provider data out of other
+providers' requests. Temporary Search results stay out of persistent records.
 
 ## Behavior to preserve
 

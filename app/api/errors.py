@@ -63,6 +63,24 @@ def classify_error(exc: Exception) -> WorkbenchError:
         "code": code or None,
         **provider_error_fields(error),
     }
+    # A backend outage may mention billing or policy in its diagnostic.
+    # It cannot establish that the request was rejected before processing.
+    if status in (408, 504) or isinstance(exc, (openai.APITimeoutError, httpx.TimeoutException)):
+        return WorkbenchError(
+            "timeout",
+            "The request timed out after submission. Its server outcome and charge may be unknown. "
+            "No automatic resubmission was made. Inspect usage before rerunning.",
+            uncertain=True,
+            **base,
+        )
+    if status is not None and status >= 500:
+        return WorkbenchError(
+            "server",
+            "OpenAI returned a server error. The outcome may be uncertain. Automatic resubmission "
+            "is disabled to avoid duplicate charges. Review usage before rerunning.",
+            uncertain=True,
+            **base,
+        )
     if code in {
         "moderation_blocked",
         "content_policy_violation",
@@ -108,14 +126,6 @@ def classify_error(exc: Exception) -> WorkbenchError:
             "documented controls and image limits. The selected settings were preserved.",
             **base,
         )
-    if isinstance(exc, (openai.APITimeoutError, httpx.TimeoutException)):
-        return WorkbenchError(
-            "timeout",
-            "The request timed out after submission. Its server outcome and charge may be unknown. "
-            "No automatic resubmission was made; inspect usage before rerunning.",
-            uncertain=True,
-            **base,
-        )
     if isinstance(exc, openai.APIConnectionError):
         cause = exc.__cause__
         if isinstance(cause, httpx.ConnectError):
@@ -125,14 +135,6 @@ def classify_error(exc: Exception) -> WorkbenchError:
         return WorkbenchError(
             "network",
             "The connection failed. The server outcome may be unknown; no automatic resubmission.",
-            uncertain=True,
-            **base,
-        )
-    if status is not None and status >= 500:
-        return WorkbenchError(
-            "server",
-            "OpenAI returned a server error. The outcome may be uncertain; automatic resubmission "
-            "is disabled to avoid duplicate charges. Review usage before rerunning.",
             uncertain=True,
             **base,
         )
